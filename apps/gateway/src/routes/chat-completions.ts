@@ -199,6 +199,28 @@ export function registerChatCompletionsRoute(
               return;
             }
 
+            if (abortController.signal.aborted) {
+              // Client disconnected. The request may already have reached
+              // the provider and incurred real cost before any byte was
+              // flushed back -- refunding here would let a client cancel
+              // for free after the provider started working. Keep the
+              // reservation as-is (reconcile is a no-op: actual ==
+              // estimated) rather than failing over to another target or
+              // refunding the hold.
+              request.log.warn({ provider: target.provider, model: target.model }, "client aborted before first byte");
+              await rateLimitScripts.reconcile(deps.redis, {
+                virtualKeyId: virtualKey.id,
+                teamId: team.id,
+                budgetPeriodKey,
+                estimatedTokens: estimatedTotalTokens,
+                actualTokens: estimatedTotalTokens,
+                estimatedCostMicros,
+                actualCostMicros: estimatedCostMicros,
+              });
+              responseFinished = true;
+              return;
+            }
+
             await rateLimitScripts.refund(deps.redis, {
               virtualKeyId: virtualKey.id,
               teamId: team.id,

@@ -41,6 +41,30 @@ true actual usage for streaming responses, since the adapters do not yet
 surface a final usage count from provider SSE streams -- flagged as a
 known gap below.)
 
+SECOND BUG FOUND AND FIXED (via automated security review of the commit):
+  The initial fix above refunded the full reservation on *any* abort
+  before firstByteFlushed, including a disconnect that happened after the
+  request was already dispatched to the provider. That's a quota/budget
+  bypass: a client could cancel every request just before the provider's
+  first byte and be refunded every time, even though the provider may
+  have already started (and been billed for) real work.
+
+  Fix: check abortController.signal.aborted explicitly in the catch
+  block. On a genuine client abort, do NOT refund and do NOT fail over to
+  another target -- reconcile with actual == estimated (a no-op
+  settlement that keeps the full hold) and stop. Refund is now reserved
+  for real pre-byte failures: a connection error, DNS failure, or an
+  explicit 4xx/5xx from the provider before any content was returned.
+
+Verification of the corrected refund logic (live Docker stack):
+  1. Created a fresh virtual key, confirmed its rl:{id} hash was empty.
+  2. Sent a streaming request, killed curl via `timeout 0.005` (5ms --
+     before mock-llm's first word, which arrives at ~20ms).
+  3. Redis state after: req=1, tok=1007 (the full reservation, NOT
+     refunded to empty/zero).
+  Conclusion: a client abort before the first byte no longer grants a
+  free quota refund.
+
 KNOWN LIMITATION (not fixed in this pass):
   shortcut: streaming reconcile always reconciles the pre-dispatch token
   estimate against itself (net-zero delta), because none of the three

@@ -3,10 +3,13 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: llmgateway
-      POSTGRES_PASSWORD: llmgateway
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set, see .env.example}
       POSTGRES_DB: llmgateway
     ports:
-      - "55432:5432" # host 5432 is commonly taken by a local Postgres install
+      # Loopback-only: this is a local dev credential, never meant to be
+      # reachable from outside the host. Host 5432 is commonly already
+      # taken by a local Postgres install, hence the alternate port.
+      - "127.0.0.1:55432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -17,10 +20,12 @@ services:
 
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set, see .env.example}"]
     ports:
-      - "56379:6379" # host 6379 is commonly taken by a local Redis install
+      # Loopback-only, same rationale as postgres above.
+      - "127.0.0.1:56379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "--no-auth-warning", "ping"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -30,14 +35,14 @@ services:
       context: ..
       dockerfile: apps/mock-llm/Dockerfile
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   migrate:
     build:
       context: ..
       dockerfile: packages/db/Dockerfile
     environment:
-      DATABASE_URL: postgres://llmgateway:llmgateway@postgres:5432/llmgateway
+      DATABASE_URL: postgres://llmgateway:${POSTGRES_PASSWORD}@postgres:5432/llmgateway
     depends_on:
       postgres:
         condition: service_healthy
@@ -48,8 +53,8 @@ services:
       dockerfile: apps/gateway/Dockerfile
     environment:
       PORT: 8080
-      REDIS_URL: redis://redis:6379
-      DATABASE_URL: postgres://llmgateway:llmgateway@postgres:5432/llmgateway
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      DATABASE_URL: postgres://llmgateway:${POSTGRES_PASSWORD}@postgres:5432/llmgateway
       # Point at mock-llm for local parity testing; override with real
       # provider keys + default base URLs for a live run (see .env.example).
       GROQ_BASE_URL: http://mock-llm:9090
@@ -60,7 +65,7 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-local-dev-unused}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -76,13 +81,13 @@ services:
     environment:
       PORT: 3000
       NODE_ENV: production
-      DATABASE_URL: postgres://llmgateway:llmgateway@postgres:5432/llmgateway
-      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://llmgateway:${POSTGRES_PASSWORD}@postgres:5432/llmgateway
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set, see .env.example}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:?ADMIN_PASSWORD_HASH must be set, see .env.example}
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -98,8 +103,8 @@ services:
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
-      - "16686:16686" # Jaeger UI
-      - "4318:4318" # OTLP HTTP receiver
+      - "127.0.0.1:16686:16686" # Jaeger UI
+      - "127.0.0.1:4318:4318" # OTLP HTTP receiver
 
 volumes:
   postgres-data:
