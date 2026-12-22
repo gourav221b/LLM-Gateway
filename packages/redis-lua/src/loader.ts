@@ -38,13 +38,19 @@ async function evalWithFallback(
 // Binds the RPM/TPM key to its window bucket (same idea as budgetKey's
 // yyyymm suffix), so a reconcile that lands after the window has rolled
 // over finds EXISTS == 0 on the *old* bucket rather than silently
-// mutating a newer, unrelated window's counters.
-function windowBucket(windowSeconds: number): number {
+// mutating a newer, unrelated window's counters. The bucket MUST be
+// computed once, at reserve() time, and threaded through to the matching
+// reconcile()/refund() call explicitly -- calling this fresh inside each
+// of those functions (as the previous version did) lets a slow request
+// straddle a window boundary and have its reconcile silently miss the
+// bucket its reservation actually lives in, leaving that reservation
+// stuck at its pre-dispatch estimate until TTL expiry.
+export function windowBucket(windowSeconds: number): number {
   return Math.floor(Date.now() / 1000 / windowSeconds);
 }
 
-function rlKey(virtualKeyId: string, windowSeconds: number): string {
-  return `rl:{${virtualKeyId}}:${windowBucket(windowSeconds)}`;
+function rlKey(virtualKeyId: string, bucket: number): string {
+  return `rl:{${virtualKeyId}}:${bucket}`;
 }
 
 function budgetKey(teamId: string, periodKey: string): string {
@@ -59,6 +65,12 @@ export interface ReserveArgs {
   maxTokens: number;
   estimatedTokens: number;
   windowSeconds: number;
+  /** Compute once per attempt with windowBucket(windowSeconds) before
+   * calling reserve, and pass the SAME value to the matching
+   * reconcile()/refund() call for this attempt -- never recompute it
+   * independently at reconcile time, or a slow request straddling a
+   * window boundary will reconcile against the wrong bucket. */
+  windowBucket: number;
   maxBudgetMicros: number;
   estimatedCostMicros: number;
   budgetWindowSeconds: number;
@@ -78,7 +90,13 @@ export interface ReconcileArgs {
   virtualKeyId: string;
   teamId: string;
   budgetPeriodKey: string;
-  /** Must match the windowSeconds used on the original reserve() call. */
+  /** The SAME bucket value passed to the matching reserve() call for this
+   * attempt (or any windowBucket(windowSeconds) value, for a fail-open
+   * attempt that never called reserve() at all). */
+  windowBucket: number;
+  /** Needed to set a correct TTL if this reconcile must create the key
+   * itself (no hold was ever taken, e.g. the fail-open path). Must match
+   * the windowSeconds the bucket above was computed with. */
   windowSeconds: number;
   /** Used only if estimatedTokens/estimatedCostMicros are 0 and a key must
    * be created here (no hold was ever taken, e.g. the fail-open path). */
@@ -119,7 +137,7 @@ export function createRateLimitScripts(): RateLimitScripts {
 
     async reserve(redis, args) {
       const result = (await evalWithFallback(redis, reserveScript, 2, [
-        rlKey(args.virtualKeyId, args.windowSeconds),
+        rlKey(args.virtualKeyId, args.windowBucket),
         budgetKey(args.teamId, args.budgetPeriodKey),
         args.maxRequests,
         args.maxTokens,
@@ -141,7 +159,7 @@ export function createRateLimitScripts(): RateLimitScripts {
 
     async reconcile(redis, args) {
       const result = (await evalWithFallback(redis, reconcileScript, 2, [
-        rlKey(args.virtualKeyId, args.windowSeconds),
+        rlKey(args.virtualKeyId, args.windowBucket),
         budgetKey(args.teamId, args.budgetPeriodKey),
         args.estimatedTokens,
         args.actualTokens,
@@ -156,7 +174,7 @@ export function createRateLimitScripts(): RateLimitScripts {
 
     async refund(redis, args) {
       const result = (await evalWithFallback(redis, reconcileScript, 2, [
-        rlKey(args.virtualKeyId, args.windowSeconds),
+        rlKey(args.virtualKeyId, args.windowBucket),
         budgetKey(args.teamId, args.budgetPeriodKey),
         args.estimatedTokens,
         0,

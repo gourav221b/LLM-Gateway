@@ -1,7 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert";
 import { Redis } from "ioredis";
-import { createRateLimitScripts } from "./loader.js";
+import { createRateLimitScripts, windowBucket } from "./loader.js";
 
 const REDIS_URL = process.env.TEST_REDIS_URL ?? "redis://127.0.0.1:6379";
 
@@ -18,11 +18,16 @@ after(() => {
 });
 
 function baseArgs() {
+  const windowSeconds = 60;
   return {
     virtualKeyId: `test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     teamId: `team-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     budgetPeriodKey: "202601",
-    windowSeconds: 60,
+    windowSeconds,
+    // Computed once per test "transaction", mirroring how a real caller
+    // must compute it once per request attempt and reuse it across the
+    // matching reserve/reconcile/refund calls.
+    windowBucket: windowBucket(windowSeconds),
     budgetWindowSeconds: 2_592_000,
   };
 }
@@ -194,6 +199,58 @@ test("rl key is bound to its window bucket, so a new window never shares a key w
   // reservation.
   const priorBucketExists = await redis.exists(keyForBucket(bucketNow - 1));
   assert.equal(priorBucketExists, 0);
+});
+
+test("reconciling bucket N leaves an independent bucket N+1 reservation untouched", async () => {
+  // This is the scenario an explicit windowBucket argument exists to
+  // prevent: a slow request reserves in bucket N, then (because it ran
+  // long enough to straddle the window boundary) a DIFFERENT, unrelated
+  // request reserves in bucket N+1 for the same virtual key before the
+  // first request's reconcile runs. The first request's reconcile must
+  // still target bucket N explicitly -- not whatever Date.now() resolves
+  // to at reconcile time -- or it would either miss its own reservation
+  // or, worse, land on and corrupt the unrelated N+1 reservation.
+  const ids = baseArgs();
+  const bucketN = ids.windowBucket;
+  const bucketNPlus1 = bucketN + 1;
+
+  await scripts.reserve(redis, {
+    ...ids,
+    windowBucket: bucketN,
+    maxRequests: 10,
+    maxTokens: 1000,
+    estimatedTokens: 100,
+    maxBudgetMicros: 1_000_000,
+    estimatedCostMicros: 0,
+  });
+
+  await scripts.reserve(redis, {
+    ...ids,
+    windowBucket: bucketNPlus1,
+    maxRequests: 10,
+    maxTokens: 1000,
+    estimatedTokens: 30,
+    maxBudgetMicros: 1_000_000,
+    estimatedCostMicros: 0,
+  });
+
+  // Reconcile the FIRST request, explicitly against bucket N -- this is
+  // the fix: the caller passes back the exact bucket it reserved in,
+  // rather than letting reconcile recompute "now".
+  await scripts.reconcile(redis, {
+    ...ids,
+    windowBucket: bucketN,
+    estimatedTokens: 100,
+    actualTokens: 60,
+    estimatedCostMicros: 0,
+    actualCostMicros: 0,
+  });
+
+  const bucketNTok = await redis.hget(`rl:{${ids.virtualKeyId}}:${bucketN}`, "tok");
+  const bucketNPlus1Tok = await redis.hget(`rl:{${ids.virtualKeyId}}:${bucketNPlus1}`, "tok");
+
+  assert.equal(Number(bucketNTok), 60, "bucket N must reflect the reconciled actual usage");
+  assert.equal(Number(bucketNPlus1Tok), 30, "bucket N+1's independent reservation must be untouched");
 });
 
 test("50 concurrent reservations against a tight budget never double-spend", async () => {

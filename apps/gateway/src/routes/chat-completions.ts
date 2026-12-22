@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { chatCompletionRequestSchema } from "@llm-gateway/contracts";
-import { createRateLimitScripts } from "@llm-gateway/redis-lua";
+import { createRateLimitScripts, windowBucket } from "@llm-gateway/redis-lua";
 import type { Redis } from "ioredis";
 import { authenticate, type SnapshotStore } from "../auth/snapshot.js";
 import { resolveTargets } from "../routing/resolve.js";
@@ -93,6 +93,13 @@ export function registerChatCompletionsRoute(
           const estimatedTotalTokens = estimatedInputTokens + Math.min(chatRequest.max_tokens ?? target.maxTokensCap, target.maxTokensCap);
           const estimatedCostMicros = estimateCostMicros(target.provider, estimatedTotalTokens);
 
+          // Computed once per attempt and reused for every reserve/
+          // reconcile/refund call below -- recomputing it independently
+          // at reconcile time would let a slow request straddle a window
+          // boundary and reconcile against the wrong bucket (see
+          // packages/redis-lua/src/loader.ts for why that matters).
+          const rlWindowBucket = windowBucket(RPM_TPM_WINDOW_SECONDS);
+
           const reservation = await rateLimitScripts.reserve(deps.redis, {
             virtualKeyId: virtualKey.id,
             teamId: team.id,
@@ -101,6 +108,7 @@ export function registerChatCompletionsRoute(
             maxTokens: virtualKey.tpmLimit,
             estimatedTokens: estimatedTotalTokens,
             windowSeconds: RPM_TPM_WINDOW_SECONDS,
+            windowBucket: rlWindowBucket,
             maxBudgetMicros: team.monthlyBudgetUsdMicros,
             estimatedCostMicros,
             budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
@@ -133,44 +141,44 @@ export function registerChatCompletionsRoute(
             signal: abortController.signal,
           };
 
+          // Streaming-only: tracks real usage as chunks arrive so a
+          // mid-stream failure (caught below, after firstByteFlushed is
+          // already true) can still settle with the best information
+          // available, rather than silently never reconciling at all.
+          let streamActualTokens = estimatedTotalTokens;
+
           try {
             const adapter = adapterRegistry[target.provider];
 
             if (chatRequest.stream) {
-              // Falls back to the pre-dispatch estimate only if the
-              // provider never reports real usage (e.g. stream_options
-              // wasn't honored); overwritten below whenever a chunk
-              // carries a real usage object.
-              let actualTokens = estimatedTotalTokens;
-              try {
-                for await (const chunk of adapter.dispatchStream(dispatchCtx)) {
-                  if (!firstByteFlushed) {
-                    startSse(reply);
-                    firstByteFlushed = true;
-                  }
-                  writeSseChunk(reply, chunk.raw);
-                  if (chunk.usage) actualTokens = chunk.usage.totalTokens;
+              for await (const chunk of adapter.dispatchStream(dispatchCtx)) {
+                if (!firstByteFlushed) {
+                  startSse(reply);
+                  firstByteFlushed = true;
                 }
-                responseFinished = true;
-                endSse(reply);
-                await circuitBreaker.recordSuccess(target.provider, target.model);
-              } finally {
-                // When no hold was taken (fail-open path), reconcile with a
-                // zero estimate so actual usage is added to the counter
-                // instead of a nonexistent reservation being subtracted
-                // from it.
-                await rateLimitScripts.reconcile(deps.redis, {
-                  virtualKeyId: virtualKey.id,
-                  teamId: team.id,
-                  budgetPeriodKey,
-                  windowSeconds: RPM_TPM_WINDOW_SECONDS,
-                  budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
-                  estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
-                  actualTokens,
-                  estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
-                  actualCostMicros: estimateCostMicros(target.provider, actualTokens),
-                });
+                writeSseChunk(reply, chunk.raw);
+                if (chunk.usage) streamActualTokens = chunk.usage.totalTokens;
               }
+              responseFinished = true;
+              endSse(reply);
+              await circuitBreaker.recordSuccess(target.provider, target.model);
+              // Settles this attempt exactly once. A throw from
+              // dispatchStream above skips this and falls to the catch
+              // block below instead, which owns settlement for every
+              // failure/abort case -- reconciling here AND there would
+              // double-settle the same reservation.
+              await rateLimitScripts.reconcile(deps.redis, {
+                virtualKeyId: virtualKey.id,
+                teamId: team.id,
+                budgetPeriodKey,
+                windowBucket: rlWindowBucket,
+                windowSeconds: RPM_TPM_WINDOW_SECONDS,
+                budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
+                estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
+                actualTokens: streamActualTokens,
+                estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
+                actualCostMicros: estimateCostMicros(target.provider, streamActualTokens),
+              });
               return;
             }
 
@@ -181,6 +189,7 @@ export function registerChatCompletionsRoute(
               virtualKeyId: virtualKey.id,
               teamId: team.id,
               budgetPeriodKey,
+              windowBucket: rlWindowBucket,
               windowSeconds: RPM_TPM_WINDOW_SECONDS,
               budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
               estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
@@ -215,10 +224,24 @@ export function registerChatCompletionsRoute(
           } catch (err) {
             if (firstByteFlushed) {
               // Point-of-no-return: once bytes are flushed, no failover.
-              // End the stream cleanly rather than attempting another target.
+              // Settle with whatever usage was captured before the drop,
+              // then end the stream cleanly rather than attempting
+              // another target.
               request.log.error({ err }, "mid-stream error after first byte, terminating");
               responseFinished = true;
               endSse(reply);
+              await rateLimitScripts.reconcile(deps.redis, {
+                virtualKeyId: virtualKey.id,
+                teamId: team.id,
+                budgetPeriodKey,
+                windowBucket: rlWindowBucket,
+                windowSeconds: RPM_TPM_WINDOW_SECONDS,
+                budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
+                estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
+                actualTokens: streamActualTokens,
+                estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
+                actualCostMicros: estimateCostMicros(target.provider, streamActualTokens),
+              });
               return;
             }
 
@@ -235,6 +258,7 @@ export function registerChatCompletionsRoute(
                 virtualKeyId: virtualKey.id,
                 teamId: team.id,
                 budgetPeriodKey,
+                windowBucket: rlWindowBucket,
                 windowSeconds: RPM_TPM_WINDOW_SECONDS,
                 budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
                 estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
@@ -252,6 +276,7 @@ export function registerChatCompletionsRoute(
                 virtualKeyId: virtualKey.id,
                 teamId: team.id,
                 budgetPeriodKey,
+                windowBucket: rlWindowBucket,
                 windowSeconds: RPM_TPM_WINDOW_SECONDS,
                 budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
                 estimatedTokens: estimatedTotalTokens,

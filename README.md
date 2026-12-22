@@ -197,12 +197,12 @@ Every admin action — key creation, revocation, alias edits, login attempts —
 pnpm test
 ```
 
-80 automated tests across all four packages, orchestrated by Turborepo, typically finishing in well under a second:
+84 automated tests across all four packages, orchestrated by Turborepo, typically finishing in well under a second:
 
 | Package | Tests | Covers |
 |---|---|---|
 | `packages/contracts` | 18 | Zod schema acceptance/rejection for requests, responses, keys, aliases |
-| `packages/redis-lua` | 7 | Atomic reserve/reconcile/refund against a live Redis, including a 50-concurrent-request race test |
+| `packages/redis-lua` | 11 | Atomic reserve/reconcile/refund against a live Redis, a 50-concurrent-request race test, fail-open usage recording, and cross-window-bucket isolation |
 | `apps/gateway` | 39 | Auth, alias routing, cache-key tenant isolation, quota estimation, circuit breaker state (live Redis) |
 | `apps/dashboard` | 16 | Password hashing, CSRF token generation/comparison, session JWT signing/verification |
 
@@ -244,11 +244,16 @@ k6 run bench/k6/overhead.js
 
 ### What this caught
 
-Three real bugs were found and fixed by actually running the system rather than reading the code:
+Running the system for real, and iterating through several rounds of automated security review of each fix, turned up a chain of real bugs — several of them introduced by the *fix* for the previous one:
 
 1. **Client-abort signal was wired to the wrong stream.** It was listening on the already-consumed request body instead of the live response socket, so disconnects never cancelled the real upstream call.
-2. **The fix for #1 introduced a quota bypass**, caught by an automated security review of the commit: refunding on every abort (including after dispatch) let a client cancel for free after a provider had already started real work. Fixed by only refunding genuine pre-dispatch failures.
-3. **Two k6 benchmark scripts were silently testing the response cache instead of the quota logic** they claimed to exercise — identical request bodies meant only the first request in a 50-request burst ever touched the real reservation path.
+2. **The fix for #1 introduced a quota bypass.** Refunding on every abort (including after dispatch) let a client cancel for free after a provider had already started real work. Fixed by only refunding genuine pre-dispatch failures, keeping the hold on a post-dispatch abort.
+3. **Fail-open requests never recorded their real usage at all.** When a team's budget denied a request but policy said serve it anyway, no reservation was ever taken — but `reconcile()` still ran as if one had been, and since the counter key only gets *created* by `reserve()`, that usage vanished entirely rather than being merely miscounted.
+4. **The RPM/TPM key had no window identifier**, risking a reconcile landing on the wrong window if a request was slow enough to straddle a minute boundary — and the first attempt at fixing this was itself incomplete (the bucket was recomputed independently inside each function instead of being computed once and threaded through), which the next round of review also caught.
+5. **A pre-byte streaming failure could be settled twice**: an inner `try/finally` always reconciled on the way out of the streaming loop, then the same exception reached an outer `catch` that refunded again.
+6. **Two k6 benchmark scripts were silently testing the response cache instead of the quota logic** they claimed to exercise — identical request bodies meant only the first request in a 50-request burst ever touched the real reservation path.
+
+Every one of these is covered by a dedicated test in `packages/redis-lua/src/loader.test.ts` or `apps/gateway`, and by a live verification against the Docker stack recorded under `test-results/`.
 
 ## Deploying
 

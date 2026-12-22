@@ -1,0 +1,68 @@
+Third Automated Security Review: Window-Bucket Threading and Double-Settlement
+=================================================================================
+
+Two findings on the accounting-fix commit, both confirmed real.
+
+FINDING 1 (MEDIUM, confirmed real): the window-bucket fix from the prior
+commit was incomplete. rlKey(virtualKeyId, windowSeconds) computed the
+bucket via Date.now() INSIDE itself, called independently by reserve(),
+reconcile(), and refund(). A slow request that straddles a window
+boundary -- reserve() runs in bucket N, but its matching reconcile()
+runs a moment later in bucket N+1 -- would silently reconcile against
+the WRONG bucket: bucket N+1 either doesn't exist yet (EXISTS == 0, the
+reconcile is dropped with no adjustment made, and bucket N's reservation
+sits at its full estimate until TTL expiry) or, combined with the
+fail-open create-on-reconcile logic from the previous fix, could create
+a phantom bucket N+1 entry instead of correctly settling bucket N.
+
+  Fix: windowBucket(windowSeconds) is now exported and must be computed
+  ONCE per request attempt, by the caller, before the reserve() call.
+  The resulting bucket number is threaded explicitly as a required
+  windowBucket field through ReserveArgs, ReconcileArgs, and refund's
+  arg type, and chat-completions.ts now does exactly this (const
+  rlWindowBucket = windowBucket(...), reused in every reserve/reconcile/
+  refund call for that attempt).
+
+  Verified: packages/redis-lua/src/loader.test.ts now has
+  "reconciling bucket N leaves an independent bucket N+1 reservation
+  untouched" -- reserves in bucket N, independently reserves in bucket
+  N+1 for the same key, reconciles bucket N explicitly, and asserts
+  bucket N+1's counter is unchanged. This is the exact scenario the
+  reviewer asked to be tested.
+
+FINDING 2 (MEDIUM, confirmed real): a pre-byte streaming failure could
+be settled twice. The streaming dispatch loop was wrapped in its own
+try/finally that ALWAYS called reconcile() on the way out -- including
+when dispatchStream() threw before any chunk was yielded. That
+reconcile would run first (settling with the initial estimate, a
+no-op-shaped adjustment, or in the fail-open case, wrongly CREATING a
+phantom reservation entry for a request that never actually held one).
+The exception then continued to propagate into the OUTER catch block,
+which (since firstByteFlushed was false) went on to call refund() --
+settling the same attempt a second time.
+
+  Fix: removed the inner try/finally. The streaming reconcile for the
+  success path now runs inline, right after the loop completes normally
+  -- if dispatchStream throws, that line is simply never reached, and
+  the single outer catch block becomes the one and only place that
+  settles a failed/aborted attempt. The one genuine gap this closed a
+  different way: a MID-stream failure (after firstByteFlushed is already
+  true, previously just logged-and-returned with NO settlement at all)
+  now reconciles with whatever real usage was captured from chunks
+  before the drop, via a new streamActualTokens variable hoisted above
+  the try block.
+
+  Net effect: every one of the five ways an attempt can end --
+  streaming success, non-streaming success, mid-stream failure,
+  pre-byte abort, pre-byte non-abort failure -- now settles its
+  reservation in exactly one place, exactly once.
+
+Verified live (Docker stack, rebuilt gateway image): sent one
+non-streaming and one streaming request against the same fresh virtual
+key; Redis's rl:{keyId}:<bucket> hash correctly accumulated req=2,
+tok=37 (18 real tokens from the first request + 19 real tokens from the
+second), matching exactly what each response's own usage object
+reported -- no double-counting, no missing settlement.
+
+Full automated suite: 84 tests (11 in packages/redis-lua, up from 10),
+all passing.
