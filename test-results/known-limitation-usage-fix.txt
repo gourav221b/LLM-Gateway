@@ -1,0 +1,41 @@
+Known Limitation Fix: Streaming Reconcile Now Uses Real Usage
+=================================================================
+
+Previously flagged limitation (see ac3-abort-result.txt): streaming
+responses reconciled quota against the pre-dispatch token estimate
+instead of real provider-reported usage, because none of the adapters
+requested stream_options.include_usage (the real OpenAI-compatible
+mechanism for a final SSE chunk carrying actual token counts).
+
+Fix:
+  - apps/gateway/src/adapters/types.ts: AdapterStreamChunk now carries an
+    optional `usage` field, populated only on the chunk that reports it.
+  - groq.ts / openrouter.ts: request body now sets
+    stream_options: { include_usage: true } when streaming; the final
+    usage-bearing chunk (empty choices array) is parsed and surfaced.
+  - gemini.ts: Gemini's native usageMetadata field (already present on
+    streamed candidates) is now parsed and surfaced the same way.
+  - routes/chat-completions.ts: the streaming dispatch loop now captures
+    chunk.usage.totalTokens as it arrives and reconciles against that
+    real figure instead of the original estimate.
+  - apps/mock-llm: emits a final usage-bearing SSE chunk when the request
+    sets stream_options.include_usage, matching real provider behavior.
+
+Verification (live Docker stack):
+  Sent a streaming request with a long (~230 char) message designed to
+  produce a much larger character-based estimate than mock-llm's actual
+  reported usage.
+
+  Final SSE chunk received:
+    data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":39,
+    "total_tokens":49}}
+
+  Redis state after reconcile (rl:{<keyId>} hash):
+    req = 1
+    tok = 49   <- matches real usage.total_tokens exactly, not the
+                  larger character-based estimate
+
+Conclusion: streaming requests now settle quota against actual provider
+usage, closing the gap between streaming and non-streaming billing
+accuracy (dispatchJson() already returned real usage; this brings
+dispatchStream() to parity).

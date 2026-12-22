@@ -21,11 +21,18 @@ function buildBody(ctx: DispatchContext, stream: boolean): string {
     model: ctx.model,
     messages: ctx.request.messages,
     stream,
+    // Only meaningful when stream is true; see groq.ts for why this matters
+    // for quota reconciliation accuracy.
+    ...(stream ? { stream_options: { include_usage: true } } : {}),
     max_tokens: Math.min(ctx.request.max_tokens ?? ctx.maxTokensCap, ctx.maxTokensCap),
     temperature: ctx.request.temperature,
     top_p: ctx.request.top_p,
     stop: ctx.request.stop,
   });
+}
+
+interface StreamChunkPayload {
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null;
 }
 
 export const openrouterAdapter: ProviderAdapter = {
@@ -56,7 +63,26 @@ export const openrouterAdapter: ProviderAdapter = {
       for (const line of lines) {
         if (!line.startsWith("data:")) continue;
         const payload = line.slice("data:".length).trim();
-        yield { raw: `${line}\n\n`, isFinal: payload === "[DONE]" };
+        if (payload === "[DONE]") {
+          yield { raw: `${line}\n\n`, isFinal: true };
+          continue;
+        }
+
+        let usage: AdapterStreamChunk["usage"];
+        try {
+          const parsed = JSON.parse(payload) as StreamChunkPayload;
+          if (parsed.usage) {
+            usage = {
+              promptTokens: parsed.usage.prompt_tokens,
+              completionTokens: parsed.usage.completion_tokens,
+              totalTokens: parsed.usage.total_tokens,
+            };
+          }
+        } catch {
+          // non-JSON or malformed chunk; pass through raw without usage
+        }
+
+        yield { raw: `${line}\n\n`, isFinal: false, ...(usage ? { usage } : {}) };
       }
     }
   },

@@ -58,6 +58,7 @@ function toOpenAiChunk(model: string, text: string, finishReason: string | null)
 
 interface GeminiStreamPart {
   candidates?: { content?: { parts?: { text?: string }[] }; finishReason?: string }[];
+  usageMetadata?: { promptTokenCount: number; candidatesTokenCount: number; totalTokenCount: number };
 }
 
 export const geminiAdapter: ProviderAdapter = {
@@ -92,7 +93,15 @@ export const geminiAdapter: ProviderAdapter = {
         const text = candidate?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
         const finishReason = candidate?.finishReason ? "stop" : null;
 
-        yield { raw: toOpenAiChunk(ctx.model, text, finishReason), isFinal: false };
+        const usage = parsed.usageMetadata
+          ? {
+              promptTokens: parsed.usageMetadata.promptTokenCount,
+              completionTokens: parsed.usageMetadata.candidatesTokenCount,
+              totalTokens: parsed.usageMetadata.totalTokenCount,
+            }
+          : undefined;
+
+        yield { raw: toOpenAiChunk(ctx.model, text, finishReason), isFinal: false, ...(usage ? { usage } : {}) };
         if (finishReason) {
           yield { raw: "data: [DONE]\n\n", isFinal: true };
         }

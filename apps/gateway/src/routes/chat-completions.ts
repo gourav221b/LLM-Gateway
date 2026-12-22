@@ -127,6 +127,10 @@ export function registerChatCompletionsRoute(
             const adapter = adapterRegistry[target.provider];
 
             if (chatRequest.stream) {
+              // Falls back to the pre-dispatch estimate only if the
+              // provider never reports real usage (e.g. stream_options
+              // wasn't honored); overwritten below whenever a chunk
+              // carries a real usage object.
               let actualTokens = estimatedTotalTokens;
               try {
                 for await (const chunk of adapter.dispatchStream(dispatchCtx)) {
@@ -135,6 +139,7 @@ export function registerChatCompletionsRoute(
                     firstByteFlushed = true;
                   }
                   writeSseChunk(reply, chunk.raw);
+                  if (chunk.usage) actualTokens = chunk.usage.totalTokens;
                 }
                 responseFinished = true;
                 endSse(reply);

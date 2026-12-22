@@ -6,6 +6,7 @@ interface ChatCompletionBody {
   model: string;
   messages: { role: string; content: string }[];
   stream?: boolean;
+  stream_options?: { include_usage?: boolean };
 }
 
 function fakeReplyText(body: ChatCompletionBody): string {
@@ -88,6 +89,24 @@ async function handleChatCompletions(
     choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
   };
   reply.raw.write(`data: ${JSON.stringify(finalChunk)}\n\n`);
+
+  if (body.stream_options?.include_usage) {
+    const completionTokens = replyText.split(" ").length;
+    const usageChunk = {
+      id,
+      object: "chat.completion.chunk",
+      created: createdAt,
+      model: body.model,
+      choices: [],
+      usage: {
+        prompt_tokens: 10,
+        completion_tokens: completionTokens,
+        total_tokens: 10 + completionTokens,
+      },
+    };
+    reply.raw.write(`data: ${JSON.stringify(usageChunk)}\n\n`);
+  }
+
   reply.raw.write("data: [DONE]\n\n");
   reply.raw.end();
 }

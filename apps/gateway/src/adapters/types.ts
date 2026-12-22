@@ -1,9 +1,17 @@
 import type { ChatCompletionRequest } from "@llm-gateway/contracts";
 
+export interface StreamUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
 export interface AdapterStreamChunk {
   /** Raw SSE `data: ...\n\n` line(s), passed through to the client untouched. */
   raw: string;
   isFinal: boolean;
+  /** Present only on the final chunk, when the provider reports real usage. */
+  usage?: StreamUsage;
 }
 
 export interface DispatchContext {

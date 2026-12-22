@@ -23,6 +23,11 @@ function buildBody(ctx: DispatchContext, stream: boolean): string {
     model: ctx.model,
     messages: ctx.request.messages,
     stream,
+    // Only meaningful when stream is true; asks the provider to emit a
+    // final SSE chunk carrying real token usage (OpenAI-compatible APIs
+    // support this), so streaming reconcile settles against actual usage
+    // instead of the pre-dispatch estimate.
+    ...(stream ? { stream_options: { include_usage: true } } : {}),
     max_tokens: Math.min(ctx.request.max_tokens ?? ctx.maxTokensCap, ctx.maxTokensCap),
     temperature: ctx.request.temperature,
     top_p: ctx.request.top_p,
@@ -30,6 +35,10 @@ function buildBody(ctx: DispatchContext, stream: boolean): string {
     tools: ctx.request.tools,
     tool_choice: ctx.request.tool_choice,
   });
+}
+
+interface StreamChunkPayload {
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null;
 }
 
 export const groqAdapter: ProviderAdapter = {
@@ -60,7 +69,26 @@ export const groqAdapter: ProviderAdapter = {
       for (const line of lines) {
         if (!line.startsWith("data:")) continue;
         const payload = line.slice("data:".length).trim();
-        yield { raw: `${line}\n\n`, isFinal: payload === "[DONE]" };
+        if (payload === "[DONE]") {
+          yield { raw: `${line}\n\n`, isFinal: true };
+          continue;
+        }
+
+        let usage: AdapterStreamChunk["usage"];
+        try {
+          const parsed = JSON.parse(payload) as StreamChunkPayload;
+          if (parsed.usage) {
+            usage = {
+              promptTokens: parsed.usage.prompt_tokens,
+              completionTokens: parsed.usage.completion_tokens,
+              totalTokens: parsed.usage.total_tokens,
+            };
+          }
+        } catch {
+          // non-JSON or malformed chunk; pass through raw without usage
+        }
+
+        yield { raw: `${line}\n\n`, isFinal: false, ...(usage ? { usage } : {}) };
       }
     }
   },
