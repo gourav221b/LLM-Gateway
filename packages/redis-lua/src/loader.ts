@@ -35,8 +35,16 @@ async function evalWithFallback(
   }
 }
 
-function rlKey(virtualKeyId: string): string {
-  return `rl:{${virtualKeyId}}`;
+// Binds the RPM/TPM key to its window bucket (same idea as budgetKey's
+// yyyymm suffix), so a reconcile that lands after the window has rolled
+// over finds EXISTS == 0 on the *old* bucket rather than silently
+// mutating a newer, unrelated window's counters.
+function windowBucket(windowSeconds: number): number {
+  return Math.floor(Date.now() / 1000 / windowSeconds);
+}
+
+function rlKey(virtualKeyId: string, windowSeconds: number): string {
+  return `rl:{${virtualKeyId}}:${windowBucket(windowSeconds)}`;
 }
 
 function budgetKey(teamId: string, periodKey: string): string {
@@ -70,6 +78,11 @@ export interface ReconcileArgs {
   virtualKeyId: string;
   teamId: string;
   budgetPeriodKey: string;
+  /** Must match the windowSeconds used on the original reserve() call. */
+  windowSeconds: number;
+  /** Used only if estimatedTokens/estimatedCostMicros are 0 and a key must
+   * be created here (no hold was ever taken, e.g. the fail-open path). */
+  budgetWindowSeconds: number;
   estimatedTokens: number;
   actualTokens: number;
   estimatedCostMicros: number;
@@ -106,7 +119,7 @@ export function createRateLimitScripts(): RateLimitScripts {
 
     async reserve(redis, args) {
       const result = (await evalWithFallback(redis, reserveScript, 2, [
-        rlKey(args.virtualKeyId),
+        rlKey(args.virtualKeyId, args.windowSeconds),
         budgetKey(args.teamId, args.budgetPeriodKey),
         args.maxRequests,
         args.maxTokens,
@@ -128,12 +141,14 @@ export function createRateLimitScripts(): RateLimitScripts {
 
     async reconcile(redis, args) {
       const result = (await evalWithFallback(redis, reconcileScript, 2, [
-        rlKey(args.virtualKeyId),
+        rlKey(args.virtualKeyId, args.windowSeconds),
         budgetKey(args.teamId, args.budgetPeriodKey),
         args.estimatedTokens,
         args.actualTokens,
         args.estimatedCostMicros,
         args.actualCostMicros,
+        args.windowSeconds,
+        args.budgetWindowSeconds,
       ])) as number;
 
       return result === 1;
@@ -141,12 +156,14 @@ export function createRateLimitScripts(): RateLimitScripts {
 
     async refund(redis, args) {
       const result = (await evalWithFallback(redis, reconcileScript, 2, [
-        rlKey(args.virtualKeyId),
+        rlKey(args.virtualKeyId, args.windowSeconds),
         budgetKey(args.teamId, args.budgetPeriodKey),
         args.estimatedTokens,
         0,
         args.estimatedCostMicros,
         0,
+        args.windowSeconds,
+        args.budgetWindowSeconds,
       ])) as number;
 
       return result === 1;

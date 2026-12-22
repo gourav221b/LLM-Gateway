@@ -93,13 +93,18 @@ export const geminiAdapter: ProviderAdapter = {
         const text = candidate?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
         const finishReason = candidate?.finishReason ? "stop" : null;
 
-        const usage = parsed.usageMetadata
-          ? {
-              promptTokens: parsed.usageMetadata.promptTokenCount,
-              completionTokens: parsed.usageMetadata.candidatesTokenCount,
-              totalTokens: parsed.usageMetadata.totalTokenCount,
-            }
-          : undefined;
+        // Gemini reports usageMetadata on every chunk (cumulative so far),
+        // but only the chunk carrying finishReason has the true final
+        // total -- attach usage here only, so callers never settle
+        // against a partial in-progress count.
+        const usage =
+          finishReason && parsed.usageMetadata
+            ? {
+                promptTokens: parsed.usageMetadata.promptTokenCount,
+                completionTokens: parsed.usageMetadata.candidatesTokenCount,
+                totalTokens: parsed.usageMetadata.totalTokenCount,
+              }
+            : undefined;
 
         yield { raw: toOpenAiChunk(ctx.model, text, finishReason), isFinal: false, ...(usage ? { usage } : {}) };
         if (finishReason) {

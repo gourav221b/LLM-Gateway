@@ -12,6 +12,9 @@ import type { DispatchContext, DispatchError } from "../adapters/types.js";
 import { startSse, writeSseChunk, endSse } from "../streaming/sse.js";
 import { getTracer } from "../telemetry/otel.js";
 
+const RPM_TPM_WINDOW_SECONDS = 60;
+const BUDGET_WINDOW_SECONDS = 2_592_000;
+
 function currentBudgetPeriodKey(): string {
   const now = new Date();
   return `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
@@ -97,11 +100,18 @@ export function registerChatCompletionsRoute(
             maxRequests: virtualKey.rpmLimit,
             maxTokens: virtualKey.tpmLimit,
             estimatedTokens: estimatedTotalTokens,
-            windowSeconds: 60,
+            windowSeconds: RPM_TPM_WINDOW_SECONDS,
             maxBudgetMicros: team.monthlyBudgetUsdMicros,
             estimatedCostMicros,
-            budgetWindowSeconds: 2_592_000,
+            budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
           });
+
+          // Tracks whether reserve.lua actually incremented a counter for
+          // this attempt. On the fail-open path below, it did not -- so
+          // reconcile/refund must never subtract the estimate from a hold
+          // that was never taken (that would silently deflate the team's
+          // recorded usage on every fail-open request).
+          const reservationHeld = reservation.allowed;
 
           if (!reservation.allowed) {
             if (reservation.reason === "budget_exceeded" && team.failMode === "fail_open") {
@@ -145,13 +155,19 @@ export function registerChatCompletionsRoute(
                 endSse(reply);
                 await circuitBreaker.recordSuccess(target.provider, target.model);
               } finally {
+                // When no hold was taken (fail-open path), reconcile with a
+                // zero estimate so actual usage is added to the counter
+                // instead of a nonexistent reservation being subtracted
+                // from it.
                 await rateLimitScripts.reconcile(deps.redis, {
                   virtualKeyId: virtualKey.id,
                   teamId: team.id,
                   budgetPeriodKey,
-                  estimatedTokens: estimatedTotalTokens,
+                  windowSeconds: RPM_TPM_WINDOW_SECONDS,
+                  budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
+                  estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
                   actualTokens,
-                  estimatedCostMicros,
+                  estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
                   actualCostMicros: estimateCostMicros(target.provider, actualTokens),
                 });
               }
@@ -165,9 +181,11 @@ export function registerChatCompletionsRoute(
               virtualKeyId: virtualKey.id,
               teamId: team.id,
               budgetPeriodKey,
-              estimatedTokens: estimatedTotalTokens,
+              windowSeconds: RPM_TPM_WINDOW_SECONDS,
+              budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
+              estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
               actualTokens: result.usage.totalTokens,
-              estimatedCostMicros,
+              estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
               actualCostMicros: estimateCostMicros(target.provider, result.usage.totalTokens),
             });
 
@@ -217,22 +235,29 @@ export function registerChatCompletionsRoute(
                 virtualKeyId: virtualKey.id,
                 teamId: team.id,
                 budgetPeriodKey,
-                estimatedTokens: estimatedTotalTokens,
+                windowSeconds: RPM_TPM_WINDOW_SECONDS,
+                budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
+                estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
                 actualTokens: estimatedTotalTokens,
-                estimatedCostMicros,
+                estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
                 actualCostMicros: estimatedCostMicros,
               });
               responseFinished = true;
               return;
             }
 
-            await rateLimitScripts.refund(deps.redis, {
-              virtualKeyId: virtualKey.id,
-              teamId: team.id,
-              budgetPeriodKey,
-              estimatedTokens: estimatedTotalTokens,
-              estimatedCostMicros,
-            });
+            // Nothing to give back if no hold was ever taken.
+            if (reservationHeld) {
+              await rateLimitScripts.refund(deps.redis, {
+                virtualKeyId: virtualKey.id,
+                teamId: team.id,
+                budgetPeriodKey,
+                windowSeconds: RPM_TPM_WINDOW_SECONDS,
+                budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
+                estimatedTokens: estimatedTotalTokens,
+                estimatedCostMicros,
+              });
+            }
 
             if (isDispatchError(err) && err.kind === "pre_byte_error") {
               lastDispatchError = err;

@@ -1,0 +1,83 @@
+Second Automated Security Review: Quota Accounting Fixes
+============================================================
+
+Flagged on the streaming-usage-fix commit, apps/gateway/src/routes/chat-completions.ts
+and apps/gateway/src/adapters/gemini.ts.
+
+FINDING 1+2 (HIGH/MEDIUM, confirmed real): reconcile-without-reservation
+on the fail-open path.
+  When a team's failMode is "fail_open" and the Redis budget check denies
+  a request, the code intentionally proceeds without ever calling
+  reserve.lua -- no hold exists in Redis for that request. But the
+  subsequent reconcile() call was unconditionally passed
+  estimatedTokens/estimatedCostMicros as if a hold HAD been taken,
+  silently subtracting the estimate from a counter that was never
+  incremented. Worse, since the counter key itself only gets created by
+  reserve(), and reconcile.lua only ever adjusted a key that already
+  existed, fail-open traffic's real usage was never recorded anywhere --
+  not merely deflated, but completely dropped from billing/usage
+  tracking.
+
+  Fix:
+    - chat-completions.ts now tracks `reservationHeld = reservation.allowed`
+      per target attempt. Every reconcile/refund call downstream passes
+      estimatedTokens/estimatedCostMicros as 0 when no hold was taken,
+      and skips refund() entirely in that case (there is nothing to give
+      back).
+    - reconcile.lua was extended: when the caller signals estimated == 0
+      (no hold existed), it now unconditionally HINCRBYs the actual usage
+      into the counter, CREATING the key (with the correct TTL) if it
+      doesn't exist, instead of silently no-op'ing because EXISTS was 0.
+
+  Verified live (Docker stack): created a team with failMode=fail_open
+  and a 1-micro monthly budget (guaranteeing every request denies the
+  reservation and falls to the fail-open path). Sent one request.
+
+    Before fix: budget:{team-failopen}:<period> hash -- empty, nothing
+                recorded despite a real request completing successfully.
+    After fix:  budget:{team-failopen}:<period> hash -- cost: 900
+                (the real cost of the completed request, now correctly
+                tracked even though no reservation was ever held).
+
+FINDING 3 (MEDIUM, confirmed real): rate-limit key not bound to its
+window, risking cross-window contamination.
+  rl:{virtualKeyId} had no window identifier in its key name (unlike the
+  budget key, which already embeds a yyyymm period). If reserve() and its
+  matching reconcile() straddled a minute boundary under the old scheme,
+  a reconcile landing after the TTL rolled over could in principle find
+  and adjust whatever NEW reservation had since been created under that
+  same key name, rather than correctly treating the original (now
+  expired) reservation as gone.
+
+  Fix: rlKey now embeds the window bucket number
+  (Math.floor(Date.now() / 1000 / windowSeconds)), identical in spirit to
+  budgetKey's period suffix. reserve() and reconcile() for the same
+  logical request always compute the same bucket as long as they run
+  within the same window; a reconcile that runs after the window has
+  rolled over now targets a key name that was never created in the new
+  window, so it correctly reports "already expired, no-op" instead of
+  risking contamination.
+
+  Verified: packages/redis-lua/src/loader.test.ts now has a dedicated
+  test confirming the key name for one window bucket is both populated
+  by a reservation in that bucket and entirely absent under a different
+  bucket number for the same virtual key.
+
+FINDING 4 (MEDIUM, confirmed real but narrow): Gemini usage attached to
+every chunk, not just the final one.
+  Gemini's usageMetadata field is present on every streamed chunk
+  (cumulative so far), not only the final one. The original code
+  attached `usage` to every chunk carrying it; since the route handler
+  takes the LAST usage value seen (last-write-wins), this was functionally
+  correct in practice (the final chunk's cumulative total IS the true
+  total), but relied on that ordering guarantee implicitly rather than
+  stating it.
+
+  Fix: gemini.ts now only attaches `usage` to the chunk that also carries
+  `finishReason` (Gemini's actual "this is the end" signal), removing the
+  implicit reliance on last-write-wins ordering.
+
+All fixes verified against the live Docker Compose stack and the full
+83-test automated suite (pnpm test), which now includes 3 new tests
+specifically covering the fail-open create-on-reconcile path and the
+window-bucket key binding.

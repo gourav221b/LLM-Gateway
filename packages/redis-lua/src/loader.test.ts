@@ -22,6 +22,8 @@ function baseArgs() {
     virtualKeyId: `test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     teamId: `team-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     budgetPeriodKey: "202601",
+    windowSeconds: 60,
+    budgetWindowSeconds: 2_592_000,
   };
 }
 
@@ -153,6 +155,47 @@ test("refund fully returns a reservation on pre-stream failure", async () => {
   assert.equal(after.remainingBudgetMicros, 1_000_000);
 });
 
+test("rl key is bound to its window bucket, so a new window never shares a key with an old one", async () => {
+  const ids = baseArgs();
+
+  // The loader resolves rlKey from Date.now() at call time; this test
+  // proves the key naming itself is bucket-scoped (the actual fix for
+  // cross-window contamination) by checking two different window buckets
+  // for the same virtual key never collide on a key name, and that a
+  // reservation made in one bucket is invisible to a key check against
+  // a different bucket number -- the real mechanism reconcile.lua relies
+  // on to treat a rolled-over window as "already expired" rather than
+  // adjusting an unrelated newer reservation.
+  const windowSeconds = 60;
+  const bucketNow = Math.floor(Date.now() / 1000 / windowSeconds);
+  const keyForBucket = (bucket: number) => `rl:{${ids.virtualKeyId}}:${bucket}`;
+
+  await redis.del(keyForBucket(bucketNow), keyForBucket(bucketNow - 1));
+
+  await scripts.reserve(redis, {
+    ...ids,
+    maxRequests: 10,
+    maxTokens: 1000,
+    estimatedTokens: 50,
+    windowSeconds,
+    maxBudgetMicros: 1_000_000,
+    estimatedCostMicros: 0,
+    budgetWindowSeconds: 2_592_000,
+  });
+
+  // The reservation landed under the *current* bucket's key name...
+  const currentBucketTok = await redis.hget(keyForBucket(bucketNow), "tok");
+  assert.equal(Number(currentBucketTok), 50);
+
+  // ...and is completely absent under the previous bucket's key name --
+  // a reconcile computed against that older bucket (which is what
+  // happens automatically once the clock ticks past the window) would
+  // find EXISTS == 0 there and correctly no-op, never touching this
+  // reservation.
+  const priorBucketExists = await redis.exists(keyForBucket(bucketNow - 1));
+  assert.equal(priorBucketExists, 0);
+});
+
 test("50 concurrent reservations against a tight budget never double-spend", async () => {
   const ids = baseArgs();
 
@@ -182,7 +225,7 @@ test("50 concurrent reservations against a tight budget never double-spend", asy
   assert.ok(Number(finalBudgetState) <= maxBudgetMicros, "must never exceed budget");
 });
 
-test("reconcile on an expired/missing key is a no-op", async () => {
+test("reconcile on an expired/missing key is a no-op when a hold was taken", async () => {
   const ids = baseArgs();
 
   const ok = await scripts.reconcile(redis, {
@@ -193,4 +236,40 @@ test("reconcile on an expired/missing key is a no-op", async () => {
     actualCostMicros: 500,
   });
   assert.equal(ok, false);
+});
+
+test("reconcile with a zero estimate creates and records usage that was never reserved (fail-open path)", async () => {
+  const ids = baseArgs();
+
+  // No reserve() call at all -- simulates a fail-open admission where no
+  // hold was ever taken, but real usage still needs to be recorded.
+  const ok = await scripts.reconcile(redis, {
+    ...ids,
+    estimatedTokens: 0,
+    actualTokens: 42,
+    estimatedCostMicros: 0,
+    actualCostMicros: 7_500,
+  });
+  assert.equal(ok, true);
+
+  const tok = await redis.hget(`rl:{${ids.virtualKeyId}}:${Math.floor(Date.now() / 1000 / 60)}`, "tok");
+  const cost = await redis.hget(`budget:{${ids.teamId}}:${ids.budgetPeriodKey}`, "cost");
+  assert.equal(Number(tok), 42);
+  assert.equal(Number(cost), 7_500);
+});
+
+test("reconcile with a zero estimate is a true no-op when actual is also zero", async () => {
+  const ids = baseArgs();
+
+  const ok = await scripts.reconcile(redis, {
+    ...ids,
+    estimatedTokens: 0,
+    actualTokens: 0,
+    estimatedCostMicros: 0,
+    actualCostMicros: 0,
+  });
+  assert.equal(ok, false);
+
+  const exists = await redis.exists(`rl:{${ids.virtualKeyId}}:${Math.floor(Date.now() / 1000 / 60)}`);
+  assert.equal(exists, 0);
 });
