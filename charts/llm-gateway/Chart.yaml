@@ -1,0 +1,6 @@
+apiVersion: v2
+name: llm-gateway
+description: LLM Gateway data plane, control plane, and supporting infra
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

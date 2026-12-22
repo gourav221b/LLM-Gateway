@@ -1,0 +1,49 @@
+gateway:
+  image:
+    repository: llm-gateway/gateway
+    tag: latest
+  replicaCount: 2
+  port: 8080
+  resources: {}
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+
+dashboard:
+  image:
+    repository: llm-gateway/dashboard
+    tag: latest
+  replicaCount: 1
+  port: 3000
+  resources: {}
+  autoscaling:
+    enabled: false
+    minReplicas: 1
+    maxReplicas: 3
+    targetCPUUtilizationPercentage: 70
+
+migration:
+  image:
+    repository: llm-gateway/db-migrate
+    tag: latest
+
+env:
+  databaseUrl: ""
+  redisUrl: ""
+  otelExporterOtlpEndpoint: ""
+
+# Secret containing provider API keys, SESSION_SECRET, ADMIN_USERNAME, and
+# ADMIN_PASSWORD_HASH (NFR-SEC-1: provider secrets never live in values.yaml
+# or a ConfigMap). Set existingSecret.name to a Secret you create yourself,
+# e.g.:
+#   kubectl create secret generic llm-gateway-secrets \
+#     --from-literal=GROQ_API_KEY=... \
+#     --from-literal=OPENROUTER_API_KEY=... \
+#     --from-literal=GEMINI_API_KEY=... \
+#     --from-literal=SESSION_SECRET=... \
+#     --from-literal=ADMIN_USERNAME=admin \
+#     --from-literal=ADMIN_PASSWORD_HASH=...
+existingSecret:
+  name: ""

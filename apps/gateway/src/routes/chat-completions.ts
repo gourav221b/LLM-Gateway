@@ -1,0 +1,221 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { chatCompletionRequestSchema } from "@llm-gateway/contracts";
+import { createRateLimitScripts } from "@llm-gateway/redis-lua";
+import type { Redis } from "ioredis";
+import { authenticate, type SnapshotStore } from "../auth/snapshot.js";
+import { resolveTargets } from "../routing/resolve.js";
+import { computeCacheKey, createExactMatchCache, shouldBypassCache } from "../cache/exact-match.js";
+import { createCircuitBreaker } from "../resilience/circuit-breaker.js";
+import { estimateCostMicros, estimateInputTokens } from "../quota/estimate.js";
+import { adapterRegistry } from "../adapters/registry.js";
+import type { DispatchContext, DispatchError } from "../adapters/types.js";
+import { startSse, writeSseChunk, endSse } from "../streaming/sse.js";
+import { getTracer } from "../telemetry/otel.js";
+
+function currentBudgetPeriodKey(): string {
+  const now = new Date();
+  return `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+function isDispatchError(err: unknown): err is DispatchError {
+  return typeof err === "object" && err !== null && "kind" in err;
+}
+
+export function registerChatCompletionsRoute(
+  app: FastifyInstance,
+  deps: { redis: Redis; snapshotStore: SnapshotStore },
+): void {
+  const rateLimitScripts = createRateLimitScripts();
+  const circuitBreaker = createCircuitBreaker(deps.redis);
+  const cache = createExactMatchCache(deps.redis);
+  const tracer = getTracer();
+
+  app.post("/v1/chat/completions", async (request: FastifyRequest, reply: FastifyReply) => {
+    return tracer.startActiveSpan("chat.completions", async (span) => {
+      try {
+        const snapshot = deps.snapshotStore.get();
+        const auth = authenticate(snapshot, request.headers.authorization);
+        if (!auth.ok) {
+          return reply.code(auth.status).send({ error: { message: auth.reason, type: "auth_error" } });
+        }
+        const { virtualKey, team } = auth;
+
+        const parsed = chatCompletionRequestSchema.safeParse(request.body);
+        if (!parsed.success) {
+          return reply.code(400).send({ error: { message: "invalid_request", details: parsed.error.issues } });
+        }
+        const chatRequest = parsed.data;
+
+        const resolved = resolveTargets(snapshot, virtualKey, chatRequest.model);
+        if (!resolved.ok) {
+          return reply.code(resolved.status).send({ error: { message: resolved.reason, type: "routing_error" } });
+        }
+
+        const cacheBypassHeader = request.headers["x-gateway-cache"] as string | undefined;
+        const bypassCache = shouldBypassCache(chatRequest, cacheBypassHeader);
+        const cacheKey = computeCacheKey(team.id, chatRequest.model, chatRequest);
+
+        if (!chatRequest.stream && !bypassCache) {
+          const cached = await cache.get(cacheKey);
+          if (cached) {
+            reply.header("x-gateway-cache", "HIT");
+            return reply.send(cached);
+          }
+        }
+
+        const eligibleTargets = await circuitBreaker.filterEligible(resolved.targets);
+        if (eligibleTargets.length === 0) {
+          return reply.code(503).send({ error: { message: "no_eligible_targets", type: "resilience_error" } });
+        }
+
+        const estimatedInputTokens = estimateInputTokens(chatRequest);
+        const budgetPeriodKey = currentBudgetPeriodKey();
+
+        const abortController = new AbortController();
+        request.raw.on("close", () => {
+          if (request.raw.destroyed) abortController.abort();
+        });
+
+        let lastDispatchError: DispatchError | undefined;
+        let firstByteFlushed = false;
+
+        for (const target of eligibleTargets) {
+          const estimatedTotalTokens = estimatedInputTokens + Math.min(chatRequest.max_tokens ?? target.maxTokensCap, target.maxTokensCap);
+          const estimatedCostMicros = estimateCostMicros(target.provider, estimatedTotalTokens);
+
+          const reservation = await rateLimitScripts.reserve(deps.redis, {
+            virtualKeyId: virtualKey.id,
+            teamId: team.id,
+            budgetPeriodKey,
+            maxRequests: virtualKey.rpmLimit,
+            maxTokens: virtualKey.tpmLimit,
+            estimatedTokens: estimatedTotalTokens,
+            windowSeconds: 60,
+            maxBudgetMicros: team.monthlyBudgetUsdMicros,
+            estimatedCostMicros,
+            budgetWindowSeconds: 2_592_000,
+          });
+
+          if (!reservation.allowed) {
+            if (reservation.reason === "budget_exceeded" && team.failMode === "fail_open") {
+              // fail-open: proceed without a hold when the team's Redis budget
+              // state denies but policy says keep serving traffic
+            } else {
+              reply.header("Retry-After", "60");
+              return reply.code(429).send({
+                error: { message: reservation.reason ?? "rate_limited", type: "quota_error" },
+              });
+            }
+          }
+
+          const dispatchCtx: DispatchContext = {
+            request: chatRequest,
+            model: target.model,
+            maxTokensCap: target.maxTokensCap,
+            timeoutMs: target.timeoutMs,
+            signal: abortController.signal,
+          };
+
+          try {
+            const adapter = adapterRegistry[target.provider];
+
+            if (chatRequest.stream) {
+              let actualTokens = estimatedTotalTokens;
+              try {
+                for await (const chunk of adapter.dispatchStream(dispatchCtx)) {
+                  if (!firstByteFlushed) {
+                    startSse(reply);
+                    firstByteFlushed = true;
+                  }
+                  writeSseChunk(reply, chunk.raw);
+                }
+                endSse(reply);
+                await circuitBreaker.recordSuccess(target.provider, target.model);
+              } finally {
+                await rateLimitScripts.reconcile(deps.redis, {
+                  virtualKeyId: virtualKey.id,
+                  teamId: team.id,
+                  budgetPeriodKey,
+                  estimatedTokens: estimatedTotalTokens,
+                  actualTokens,
+                  estimatedCostMicros,
+                  actualCostMicros: estimateCostMicros(target.provider, actualTokens),
+                });
+              }
+              return;
+            }
+
+            const result = await adapter.dispatchJson(dispatchCtx);
+            await circuitBreaker.recordSuccess(target.provider, target.model);
+
+            await rateLimitScripts.reconcile(deps.redis, {
+              virtualKeyId: virtualKey.id,
+              teamId: team.id,
+              budgetPeriodKey,
+              estimatedTokens: estimatedTotalTokens,
+              actualTokens: result.usage.totalTokens,
+              estimatedCostMicros,
+              actualCostMicros: estimateCostMicros(target.provider, result.usage.totalTokens),
+            });
+
+            const responseBody = {
+              id: `chatcmpl-${Date.now()}`,
+              object: "chat.completion" as const,
+              created: Math.floor(Date.now() / 1000),
+              model: target.model,
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant" as const, content: result.content },
+                  finish_reason: result.finishReason as "stop" | "length" | "tool_calls" | "content_filter",
+                },
+              ],
+              usage: {
+                prompt_tokens: result.usage.promptTokens,
+                completion_tokens: result.usage.completionTokens,
+                total_tokens: result.usage.totalTokens,
+              },
+            };
+
+            if (!bypassCache) await cache.set(cacheKey, responseBody);
+            reply.header("x-gateway-cache", "MISS");
+            return reply.send(responseBody);
+          } catch (err) {
+            if (firstByteFlushed) {
+              // Point-of-no-return: once bytes are flushed, no failover.
+              // End the stream cleanly rather than attempting another target.
+              request.log.error({ err }, "mid-stream error after first byte, terminating");
+              endSse(reply);
+              return;
+            }
+
+            await rateLimitScripts.refund(deps.redis, {
+              virtualKeyId: virtualKey.id,
+              teamId: team.id,
+              budgetPeriodKey,
+              estimatedTokens: estimatedTotalTokens,
+              estimatedCostMicros,
+            });
+
+            if (isDispatchError(err) && err.kind === "pre_byte_error") {
+              lastDispatchError = err;
+              await circuitBreaker.recordFailure(target.provider, target.model, err.retryAfterSeconds);
+              continue;
+            }
+
+            request.log.error({ err }, "adapter dispatch failed");
+            lastDispatchError = { kind: "mid_stream_error", message: String(err) };
+            continue;
+          }
+        }
+
+        const status = lastDispatchError?.kind === "pre_byte_error" ? lastDispatchError.status : 502;
+        return reply.code(status >= 400 && status < 600 ? status : 502).send({
+          error: { message: "all_targets_exhausted", type: "upstream_error" },
+        });
+      } finally {
+        span.end();
+      }
+    });
+  });
+}

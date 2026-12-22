@@ -1,0 +1,105 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: llmgateway
+      POSTGRES_PASSWORD: llmgateway
+      POSTGRES_DB: llmgateway
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmgateway"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mock-llm:
+    build:
+      context: ..
+      dockerfile: apps/mock-llm/Dockerfile
+    ports:
+      - "9090:9090"
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: packages/db/Dockerfile
+    environment:
+      DATABASE_URL: postgres://llmgateway:llmgateway@postgres:5432/llmgateway
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: apps/gateway/Dockerfile
+    environment:
+      PORT: 8080
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://llmgateway:llmgateway@postgres:5432/llmgateway
+      # Point at mock-llm for local parity testing; override with real
+      # provider keys + default base URLs for a live run (see .env.example).
+      GROQ_BASE_URL: http://mock-llm:9090
+      GROQ_API_KEY: ${GROQ_API_KEY:-local-dev-unused}
+      OPENROUTER_BASE_URL: http://mock-llm:9090
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-local-dev-unused}
+      GEMINI_BASE_URL: http://mock-llm:9090
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-local-dev-unused}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  dashboard:
+    build:
+      context: ..
+      dockerfile: apps/dashboard/Dockerfile
+    environment:
+      PORT: 3000
+      NODE_ENV: production
+      DATABASE_URL: postgres://llmgateway:llmgateway@postgres:5432/llmgateway
+      REDIS_URL: redis://redis:6379
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set, see .env.example}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:?ADMIN_PASSWORD_HASH must be set, see .env.example}
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # Local OpenTelemetry viewer: collects OTLP traces from the gateway and
+  # exposes the Jaeger UI for inspecting gen_ai.* spans during development.
+  otel-collector:
+    image: jaegertracing/all-in-one:1.62
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686" # Jaeger UI
+      - "4318:4318" # OTLP HTTP receiver
+
+volumes:
+  postgres-data:
