@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: llmgateway
       POSTGRES_DB: llmgateway
     ports:
-      - "5432:5432"
+      - "55432:5432" # host 5432 is commonly taken by a local Postgres install
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -18,7 +18,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "56379:6379" # host 6379 is commonly taken by a local Redis install
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -54,7 +54,7 @@ services:
       # provider keys + default base URLs for a live run (see .env.example).
       GROQ_BASE_URL: http://mock-llm:9090
       GROQ_API_KEY: ${GROQ_API_KEY:-local-dev-unused}
-      OPENROUTER_BASE_URL: http://mock-llm:9090
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL_OVERRIDE:-http://mock-llm:9090}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-local-dev-unused}
       GEMINI_BASE_URL: http://mock-llm:9090
       GEMINI_API_KEY: ${GEMINI_API_KEY:-local-dev-unused}
@@ -94,7 +94,7 @@ services:
   # Local OpenTelemetry viewer: collects OTLP traces from the gateway and
   # exposes the Jaeger UI for inspecting gen_ai.* spans during development.
   otel-collector:
-    image: jaegertracing/all-in-one:1.62
+    image: jaegertracing/all-in-one:1.65.0
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:

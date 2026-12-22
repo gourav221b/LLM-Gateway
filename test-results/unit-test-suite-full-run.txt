@@ -1,0 +1,105 @@
+=== packages/contracts ===
+
+> @llm-gateway/contracts@0.1.0 test
+> tsc -b && node --test dist/**/*.test.js
+
+✔ modelAliasSchema accepts a single-target priority chain (1.208458ms)
+✔ modelAliasSchema accepts a multi-provider failover chain (0.111417ms)
+✔ modelAliasSchema rejects an unknown provider (0.241166ms)
+✔ modelAliasSchema rejects an empty targets array (0.0755ms)
+✔ chatMessageSchema accepts a minimal user message (0.73375ms)
+✔ chatMessageSchema rejects an invalid role (0.234459ms)
+✔ chatMessageSchema allows null content (e.g. a tool-call-only assistant turn) (0.060709ms)
+✔ chatCompletionRequestSchema requires at least one message (0.138667ms)
+✔ chatCompletionRequestSchema accepts a full request with tools (0.278833ms)
+✔ chatCompletionRequestSchema rejects temperature out of range (0.080958ms)
+✔ chatCompletionResponseSchema round-trips a full non-streaming response (0.099375ms)
+✔ chatCompletionChunkSchema accepts an in-progress delta chunk (0.063334ms)
+✔ chatCompletionChunkSchema rejects a mismatched object field (0.088833ms)
+✔ virtualKeySchema accepts a well-formed active key (1.575375ms)
+✔ virtualKeySchema accepts a revoked key with an ISO timestamp (0.245583ms)
+✔ virtualKeySchema rejects an empty allowedAliases list (0.220084ms)
+✔ virtualKeySchema rejects a non-positive rpmLimit (0.09875ms)
+✔ virtualKeySchema rejects a malformed createdAt (0.0875ms)
+ℹ tests 18
+ℹ suites 0
+ℹ pass 18
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 47.20225
+
+=== packages/redis-lua ===
+
+> @llm-gateway/redis-lua@0.1.0 test
+> tsc -b && node --test dist/**/*.test.js
+
+✔ reserve allows within limits and decrements remaining (5.182166ms)
+✔ reserve denies over tpm and reports reason (0.67825ms)
+✔ reserve denies over budget and reports reason (0.452084ms)
+✔ reconcile adjusts tokens and cost down to actual usage (1.127541ms)
+✔ refund fully returns a reservation on pre-stream failure (1.08725ms)
+✔ 50 concurrent reservations against a tight budget never double-spend (1.95875ms)
+✔ reconcile on an expired/missing key is a no-op (0.471417ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 77.950792
+
+=== apps/gateway ===
+
+> @llm-gateway/gateway@0.1.0 test
+> tsc -b && node --test dist/**/*.test.js
+
+✔ hashVirtualKey is deterministic and produces a sha256 hex digest (0.604417ms)
+✔ hashVirtualKey produces different hashes for different inputs (0.069292ms)
+✔ authenticate rejects a missing Authorization header (0.082ms)
+✔ authenticate rejects a non-Bearer Authorization header (0.046916ms)
+✔ authenticate rejects an unknown key (0.055125ms)
+✔ authenticate rejects a revoked key (1.015959ms)
+✔ authenticate rejects a key whose team is suspended (0.183583ms)
+✔ authenticate accepts a valid key with an active team (0.167667ms)
+✔ SnapshotStore starts unloaded and reflects replace() (0.333041ms)
+✔ shouldBypassCache bypasses on explicit header (0.441958ms)
+✔ shouldBypassCache does not bypass by default (0.056667ms)
+✔ shouldBypassCache bypasses above the temperature threshold (0.042792ms)
+✔ shouldBypassCache does not bypass at or below the temperature threshold (0.045958ms)
+✔ shouldBypassCache bypasses when tools are present (0.049959ms)
+✔ shouldBypassCache bypasses when tool_choice is set to something other than none (0.0515ms)
+✔ shouldBypassCache does not bypass when tool_choice is explicitly none (0.038625ms)
+✔ computeCacheKey is deterministic for identical inputs (0.265459ms)
+✔ computeCacheKey isolates by team (no cross-tenant cache sharing) (0.094583ms)
+✔ computeCacheKey differs when the message content differs (0.086708ms)
+✔ computeCacheKey differs when the alias differs (0.697625ms)
+✔ estimateInputTokens scales with total message character count (0.460292ms)
+✔ estimateInputTokens treats null content as zero length (0.067667ms)
+✔ estimateInputTokens sums across multiple messages (0.061875ms)
+✔ estimateCostMicros returns zero for a free-tier provider (0.047375ms)
+✔ estimateCostMicros is proportional to token count for a priced provider (0.044042ms)
+✔ estimateCostMicros falls back to a default rate for an unknown provider (0.034875ms)
+✔ a fresh provider/model pair starts CLOSED (5.711125ms)
+✔ recordFailure with an explicit retryAfterSeconds opens the circuit immediately (2.570916ms)
+✔ recordFailure below the threshold without retryAfter keeps the circuit closed (1.827375ms)
+✔ recordFailure reaching the threshold opens the circuit (2.984333ms)
+✔ recordSuccess clears the failure counter (3.453541ms)
+✔ reset clears both the cooldown and the failure counter (2.04925ms)
+✔ filterEligible drops only OPEN targets, preserving order of the rest (1.922042ms)
+✔ resolveTargets returns the alias's ordered targets when the key is allowed (1.2925ms)
+✔ resolveTargets rejects an alias the key's allowedAliases does not include (0.068708ms)
+✔ resolveTargets rejects a model string that is neither a known alias nor allowed (0.087209ms)
+✔ resolveTargets allows direct provider/model pass-through only when explicitly in allowedAliases (0.085291ms)
+✔ resolveTargets rejects direct pass-through for a provider/model not in allowedAliases (0.054458ms)
+✔ resolveTargets rejects an unregistered provider prefix as a pass-through attempt (0.045ms)
+ℹ tests 39
+ℹ suites 0
+ℹ pass 39
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 87.308542

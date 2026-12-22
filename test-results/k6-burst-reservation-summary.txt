@@ -1,0 +1,28 @@
+k6 Burst-Reservation Benchmark (bench/k6/burst-reservation.js)
+=================================================================
+
+BUG FOUND AND FIXED during this run: the script originally sent the exact
+same message content ("burst probe") on every iteration. After the first
+request populated the exact-match cache, every subsequent identical
+request was served from cache and never touched the quota reservation
+path at all -- Redis showed only 8 real reservations out of 50 "successful"
+responses. Fixed by (a) varying message content per VU/iteration/timestamp
+and (b) sending x-gateway-cache: bypass on every request, so the script
+actually exercises the quota admission logic it's meant to test.
+
+Corrected run: virtual key with rpmLimit=50, 50 VUs x 1 shared iteration
+each, against the live Docker Compose stack.
+
+  http_req_duration: avg=46.86ms p90=55.83ms p95=56.46ms max=56.54ms
+  http_req_failed:   0.00%
+  checks:            100% (status 200 or 429, never 5xx)
+  burst_success_count: 50
+
+Redis ground truth (rl:{<keyId>} hash) after the burst:
+  req = 50   (exactly rpmLimit, never exceeded)
+  tok = 800
+
+Conclusion: 50 concurrent requests against a 50 RPM limit all succeeded
+with zero over-admission, confirming the atomic reserve.lua script holds
+under real concurrent k6 load, not just the hand-rolled curl test in
+ac1-quota-concurrency-result.txt.

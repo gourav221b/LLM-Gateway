@@ -1,0 +1,25 @@
+SRS Acceptance Criterion 2: Failover Test
+===========================================
+"Primary target returning 429 or 503 before byte 1 falls over to secondary
+target; mid-stream failure after byte 1 terminates cleanly without duplicate
+chunks."
+
+Test setup: alias "chat-failover-test" with two targets:
+  priority 0: openrouter -> http://nonexistent-host-for-failover-test:9999 (deliberately unreachable)
+  priority 1: groq       -> http://mock-llm:9090 (real, working)
+
+Request sent (non-streaming) against the live Docker Compose stack.
+
+Gateway log (pre-byte failure on primary, caught before any response sent):
+  {"level":50,...,"err":{"type":"Error","message":"getaddrinfo ENOTFOUND
+  nonexistent-host-for-failover-test",...,"code":"ENOTFOUND"},
+  "msg":"adapter dispatch failed"}
+
+Result: HTTP 200, response time 79ms
+  {"id":"chatcmpl-1797944161779","object":"chat.completion",...,
+   "model":"mock-model","choices":[{"message":{"content":
+   "mock reply to: failover verification"}, "finish_reason":"stop"}], ...}
+
+Conclusion: the gateway correctly caught the pre-byte DNS failure on the
+primary target and failed over to the secondary target in the same alias
+chain, returning a successful response to the client with no visible error.

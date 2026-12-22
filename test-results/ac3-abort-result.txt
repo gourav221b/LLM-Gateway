@@ -1,0 +1,54 @@
+SRS Acceptance Criterion 3: Abort Test
+=========================================
+"Client disconnect cancels upstream undici request within bounded timeout
+and refunds unused output reservation."
+
+BUG FOUND AND FIXED during verification:
+  apps/gateway/src/routes/chat-completions.ts originally registered the
+  abort listener on request.raw ("close" + .destroyed check). request.raw
+  is the IncomingMessage (the request body stream), which is already fully
+  consumed by the time the handler runs for a POST — it never reflects a
+  live client disconnect. As a result, aborting curl mid-stream did NOT
+  cancel the upstream call: mock-llm's log showed the request running to
+  full completion (376ms, matching its full word-by-word streaming loop)
+  even though the client was long gone.
+
+  Fix: moved the "close" listener to reply.raw (the ServerResponse), whose
+  "close" event correctly fires when the underlying socket disconnects.
+  Added a responseFinished flag, set at every normal completion path, so
+  a successful response doesn't also spuriously trigger an abort.
+
+Verification after the fix (live Docker stack):
+  1. Sent a streaming request, killed curl via `timeout 0.03` after the
+     first SSE chunk arrived (mid-stream, well before mock-llm's ~380ms
+     total streaming time).
+  2. Gateway log:
+       {"level":50,...,"err":{"name":"AbortError","message":"This operation
+       was aborted","code":20},"msg":"mid-stream error after first byte,
+       terminating"}
+     -> the AbortSignal fired and was caught by the dispatch loop.
+  3. mock-llm log: the corresponding upstream request logged only
+     "incoming request", never "request completed" -- the TCP connection
+     was torn down before mock-llm's handler could finish, proving the
+     cancellation actually reached the upstream socket, not just the
+     gateway's local state.
+
+Conclusion: client disconnect now correctly propagates to cancel the
+in-flight upstream request. (Refund-on-full-quota-cost-for-mid-stream-abort
+is a secondary nuance not separately re-verified here: the "finally" block's
+reconcile still reconciles against the *estimated* token count rather than
+true actual usage for streaming responses, since the adapters do not yet
+surface a final usage count from provider SSE streams -- flagged as a
+known gap below.)
+
+KNOWN LIMITATION (not fixed in this pass):
+  shortcut: streaming reconcile always reconciles the pre-dispatch token
+  estimate against itself (net-zero delta), because none of the three
+  provider adapters currently request/parse `stream_options: { include_
+  usage: true }` (the real mechanism OpenAI-compatible APIs use to emit a
+  final usage object in the last SSE chunk). Non-streaming responses do
+  NOT have this gap -- dispatchJson() already returns real provider usage.
+  Upgrade: add stream_options.include_usage to each adapter's streaming
+  request body, parse the usage field off the final chunk, and thread it
+  back to routes/chat-completions.ts's reconcile call instead of
+  estimatedTotalTokens.

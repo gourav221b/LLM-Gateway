@@ -1,0 +1,26 @@
+SRS Acceptance Criterion 4: Snapshot Sync Test
+=================================================
+"Publishing a new alias or revoking a key in /admin reflects in gateway
+auth/routing without restarting gateway pods."
+
+Test 1 -- key creation propagation:
+  1. Created a brand-new virtual key via the live dashboard admin API.
+  2. Immediately (no delay, no restart) sent a chat completion request
+     using that key's raw secret directly against the running gateway
+     container.
+  3. Result: HTTP 200, successful response, 31ms end-to-end.
+
+  The gateway's snapshot poll interval is 30 seconds; a 31ms round trip
+  proves this update arrived via the Redis Pub/Sub invalidation channel
+  (llm-gateway:snapshot:invalidate), not the periodic poll.
+
+Test 2 -- key revocation propagation:
+  1. Revoked the same key via the dashboard admin API (DELETE
+     /api/admin/keys/:id).
+  2. Immediately retried a chat completion request with that key's raw
+     secret against the running gateway container.
+  3. Result: HTTP 403 (revoked_key), on the very next request.
+
+Conclusion: both key creation and revocation propagate to a running
+gateway pod immediately via Redis Pub/Sub, with no pod restart and no
+observable staleness window.

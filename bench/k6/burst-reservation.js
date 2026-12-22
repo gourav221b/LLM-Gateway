@@ -30,14 +30,23 @@ const GATEWAY_URL = __ENV.GATEWAY_URL ?? "http://localhost:8080";
 const VIRTUAL_KEY = __ENV.VIRTUAL_KEY ?? "burst-test-key";
 
 export default function () {
+  // Content must vary per iteration (exec id + VU + iteration) so the
+  // exact-match cache never intercepts these requests before they reach
+  // the quota reservation path -- a fixed prompt here would make every
+  // request after the first a cache HIT, silently bypassing the very
+  // admission logic this script exists to exercise.
   const payload = JSON.stringify({
     model: __ENV.MODEL_ALIAS ?? "chat-fast",
-    messages: [{ role: "user", content: "burst probe" }],
+    messages: [{ role: "user", content: `burst probe ${__VU}-${__ITER}-${Date.now()}` }],
     stream: false,
   });
 
   const res = http.post(`${GATEWAY_URL}/v1/chat/completions`, payload, {
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${VIRTUAL_KEY}` },
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${VIRTUAL_KEY}`,
+      "x-gateway-cache": "bypass",
+    },
   });
 
   if (res.status === 200) successCount.add(1);

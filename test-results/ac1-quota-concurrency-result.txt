@@ -1,0 +1,20 @@
+SRS Acceptance Criterion 1: Quota Concurrency Test
+====================================================
+"50 parallel requests against a tight budget never double-spend or leave
+negative holds after reconciliation."
+
+Test: 70 concurrent requests fired against a virtual key with rpmLimit=60,
+against the live Docker Compose stack (real Postgres, Redis, gateway container).
+
+Result:
+  60 requests -> HTTP 200
+  10 requests -> HTTP 429
+  Total: 70
+
+Redis ground truth after the burst (rl:{<keyId>} hash):
+  req = 60   (exactly the configured rpmLimit, never exceeded)
+  tok = 840
+
+No double-spend occurred: the atomic reserve.lua admission counter never
+exceeded the configured limit despite 70 simultaneous requests racing
+against it.

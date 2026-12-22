@@ -11,12 +11,13 @@
     "build": "tsc -b",
     "typecheck": "tsc -b --noEmit",
     "lint": "echo 'no lint configured yet'",
-    "test": "echo 'no tests yet'"
+    "test": "tsc -b && node --test dist/**/*.test.js"
   },
   "dependencies": {
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@types/node": "^22.10.2",
     "typescript": "^5.7.2"
   }
 }

@@ -72,8 +72,15 @@ export function registerChatCompletionsRoute(
         const budgetPeriodKey = currentBudgetPeriodKey();
 
         const abortController = new AbortController();
-        request.raw.on("close", () => {
-          if (request.raw.destroyed) abortController.abort();
+        let responseFinished = false;
+        // reply.raw (the ServerResponse) is the correct signal for a client
+        // disconnect: its "close" fires whenever the underlying socket goes
+        // away, including mid-stream. request.raw's body stream is already
+        // fully consumed by the time this handler runs, so it never reflects
+        // a live disconnect. Guard with responseFinished so a normal,
+        // successful completion doesn't also trigger an abort.
+        reply.raw.on("close", () => {
+          if (!responseFinished) abortController.abort();
         });
 
         let lastDispatchError: DispatchError | undefined;
@@ -129,6 +136,7 @@ export function registerChatCompletionsRoute(
                   }
                   writeSseChunk(reply, chunk.raw);
                 }
+                responseFinished = true;
                 endSse(reply);
                 await circuitBreaker.recordSuccess(target.provider, target.model);
               } finally {
@@ -179,12 +187,14 @@ export function registerChatCompletionsRoute(
 
             if (!bypassCache) await cache.set(cacheKey, responseBody);
             reply.header("x-gateway-cache", "MISS");
+            responseFinished = true;
             return reply.send(responseBody);
           } catch (err) {
             if (firstByteFlushed) {
               // Point-of-no-return: once bytes are flushed, no failover.
               // End the stream cleanly rather than attempting another target.
               request.log.error({ err }, "mid-stream error after first byte, terminating");
+              responseFinished = true;
               endSse(reply);
               return;
             }
@@ -209,6 +219,7 @@ export function registerChatCompletionsRoute(
           }
         }
 
+        responseFinished = true;
         const status = lastDispatchError?.kind === "pre_byte_error" ? lastDispatchError.status : 502;
         return reply.code(status >= 400 && status < 600 ? status : 502).send({
           error: { message: "all_targets_exhausted", type: "upstream_error" },

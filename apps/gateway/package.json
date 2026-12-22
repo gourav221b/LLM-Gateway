@@ -9,7 +9,7 @@
     "start": "node dist/index.js",
     "typecheck": "tsc -b --noEmit",
     "lint": "echo 'no lint configured yet'",
-    "test": "echo 'no tests yet'"
+    "test": "tsc -b && node --test dist/**/*.test.js"
   },
   "dependencies": {
     "@llm-gateway/contracts": "workspace:*",

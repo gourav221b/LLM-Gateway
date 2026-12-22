@@ -4,6 +4,10 @@
 // two groups' http_req_duration in the summary.
 import http from "k6/http";
 import { check } from "k6";
+import { Trend } from "k6/metrics";
+
+const gatewayDuration = new Trend("gateway_leg_duration_ms", true);
+const directDuration = new Trend("direct_leg_duration_ms", true);
 
 export const options = {
   scenarios: {
@@ -34,10 +38,15 @@ const payload = JSON.stringify({
 
 export function viaGateway() {
   const res = http.post(`${GATEWAY_URL}/v1/chat/completions`, payload, {
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${VIRTUAL_KEY}` },
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${VIRTUAL_KEY}`,
+      "x-gateway-cache": "bypass",
+    },
     tags: { leg: "gateway" },
   });
   check(res, { "gateway: status 200": (r) => r.status === 200 });
+  gatewayDuration.add(res.timings.duration);
 }
 
 export function directUpstream() {
@@ -46,4 +55,5 @@ export function directUpstream() {
     tags: { leg: "direct" },
   });
   check(res, { "direct: status 200": (r) => r.status === 200 });
+  directDuration.add(res.timings.duration);
 }
