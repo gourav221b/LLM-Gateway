@@ -1,11 +1,31 @@
 import type { FastifyReply } from "fastify";
 
+// reply.raw.writeHead() bypasses Fastify's normal response pipeline
+// entirely -- including the @fastify/cors plugin's onSend hook, which
+// only runs for responses sent through reply.send(). A streaming SSE
+// response has to call writeHead() directly (there's no other way to
+// start writing chunks before the body is known), so CORS headers for
+// the playground's direct browser-to-gateway requests have to be set
+// here explicitly, matching the same origin policy the cors plugin uses.
+function corsHeaders(reply: FastifyReply): Record<string, string> {
+  const requestOrigin = reply.request.headers.origin;
+  const allowedOrigins = process.env.CORS_ALLOWED_ORIGINS?.split(",").map((o) => o.trim());
+
+  if (!requestOrigin) return {};
+  if (!allowedOrigins) return { "Access-Control-Allow-Origin": "*" };
+  if (allowedOrigins.includes(requestOrigin)) {
+    return { "Access-Control-Allow-Origin": requestOrigin, Vary: "Origin" };
+  }
+  return {};
+}
+
 export function startSse(reply: FastifyReply): void {
   reply.raw.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
     Connection: "keep-alive",
     "x-gateway-cache": "MISS",
+    ...corsHeaders(reply),
   });
 }
 

@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import cors from "@fastify/cors";
 import type { Redis } from "ioredis";
 import type { SnapshotStore } from "./auth/snapshot.js";
 import { registerHealthRoutes, type ReadinessState } from "./routes/health.js";
@@ -32,6 +33,20 @@ export function buildServer(deps: BuildServerDeps): BuildServerResult {
   // Readiness flips true once the snapshot loader confirms an initial
   // snapshot is loaded; healthz is pure liveness and is always ok.
   const readiness: ReadinessState = { ready: false };
+
+  // The playground (apps/dashboard) streams prompts directly from the
+  // browser against this gateway -- a cross-origin request by design, per
+  // the "never proxy LLM streams through Next.js" architecture. Auth here
+  // is a bearer token the browser already holds, not a cookie, so there's
+  // no CSRF exposure in allowing it; CORS_ALLOWED_ORIGINS still lets a
+  // real deployment lock this down to the dashboard's actual origin
+  // instead of defaulting to "*".
+  const allowedOrigins = process.env.CORS_ALLOWED_ORIGINS?.split(",").map((o) => o.trim()) ?? "*";
+  void app.register(cors, {
+    origin: allowedOrigins,
+    methods: ["GET", "POST"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-gateway-cache"],
+  });
 
   registerHealthRoutes(app, readiness);
   registerChatCompletionsRoute(app, deps);
