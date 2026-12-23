@@ -34,11 +34,13 @@ POST /v1/chat/completions
 
 **Data plane** (`apps/gateway`) — an OpenAI-compatible `/v1/chat/completions` endpoint. Handles auth, routing, caching, rate limiting, failover, and streaming. Nothing in this request path touches Postgres.
 
-**Control plane** (`apps/dashboard`) — a Next.js admin console. Create and revoke virtual keys (the raw secret is shown exactly once), define model aliases with ordered provider fallback chains, inspect and force-reset circuit breakers. A playground page streams prompts directly against the gateway from the browser — never proxied through the dashboard server.
+**Control plane** (`apps/dashboard`) — a Next.js admin console. Create and revoke virtual keys (the raw secret is shown exactly once), create and edit model aliases with ordered provider fallback chains, inspect and force-reset circuit breakers. A playground page streams prompts directly against the gateway from the browser — never proxied through the dashboard server.
 
 **Shared packages** — Zod schemas (`packages/contracts`), the atomic rate-limiting Lua scripts and their TypeScript loader (`packages/redis-lua`), and the Postgres schema plus migration runner (`packages/db`).
 
 **Provider adapters** — Groq and OpenRouter speak OpenAI's wire format natively; Gemini gets a real translation layer (`contents`/`parts` request shape, candidate-based streaming response, its own usage-metadata field). All three normalize to the same internal interface so the rest of the gateway never needs to know which provider it's talking to.
+
+**Tool calling** works through all three providers. `tools` and `tool_choice` are passed to Groq and OpenRouter as-is and translated for Gemini (`functionDeclarations`, `toolConfig`, and `functionCall`/`functionResponse` parts for the back-and-forth). Replies come back in OpenAI's shape either way: `message.tool_calls` with `finish_reason: "tool_calls"` for non-streaming requests, and `delta.tool_calls` chunks when streaming.
 
 ## Architecture
 
@@ -58,9 +60,15 @@ Every request to `/v1/chat/completions` goes through the same pipeline, implemen
 
 RPM, TPM, and monthly budget admission all happen in one Redis round trip ([`packages/redis-lua/src/scripts/reserve.lua`](packages/redis-lua/src/scripts/reserve.lua)) — not three separate checks, which would let concurrent requests race past each other. Money is tracked as integer "micros" (1 USD = 1,000,000) everywhere, never floating point.
 
+Costs come from a per-model price table ([`apps/gateway/src/quota/estimate.ts`](apps/gateway/src/quota/estimate.ts)) with separate input and output prices. The admission estimate prices the prompt plus the full `max_tokens` the request could produce; reconcile then charges the real prompt and completion tokens the provider reported. The built-in table covers a few common models and can be overridden or extended per deployment with `MODEL_PRICING`. A model with no price is charged at a deliberately high fallback rate, and logged once, so an unpriced model can never slip past a team's budget as "free". OpenRouter's `:free` models are the one case priced at zero.
+
 Two keys per reservation: a one-minute window for RPM/TPM, and a monthly window for the team's USD spend. [`reconcile.lua`](packages/redis-lua/src/scripts/reconcile.lua) adjusts both down (or up) to actual usage afterward; a full refund is just reconcile called with `actual = 0`, used when a request never reaches a provider at all.
 
 A client disconnecting mid-request is handled deliberately: if the provider hasn't sent back any content yet, the reservation is kept in full rather than refunded — the request may already be running on the provider's side, and refunding on every abort would let a client cancel for free after real cost had already been incurred. Refund is reserved for cases where the request provably never reached a provider.
+
+### Usage history
+
+Redis decides admission; Postgres keeps the record. Every settled request adds its tokens and cost to an in-memory buffer in the gateway ([`apps/gateway/src/usage/recorder.ts`](apps/gateway/src/usage/recorder.ts)), grouped into one-minute buckets per team, key, provider and model, along with cache hits and failovers. A background timer writes the buffer to the `usage_rollups` table every 10 seconds (`USAGE_FLUSH_INTERVAL_MS`) and once more on shutdown. Each write is an upsert that adds onto the bucket's existing row, so several gateway replicas writing the same minute add up rather than overwrite each other. If Postgres is unreachable, rows stay buffered and are retried on the next flush; the request path never waits on the database.
 
 ### Snapshot sync
 
@@ -115,6 +123,9 @@ cp .env.example .env
 | `DATABASE_URL`, `REDIS_URL` | Used when running `apps/gateway` or `packages/db` directly, outside Compose. |
 | `SESSION_SECRET` | Signs the dashboard's session JWT. At least 32 characters. |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` | The one admin credential this build supports (no multi-user SSO in v1). Generate the hash: `node -e "const{randomBytes,scryptSync}=require('crypto');const s=randomBytes(16);console.log(s.toString('hex')+':'+scryptSync(process.argv[1],s,64).toString('hex'))" "your-password"` |
+| `MODEL_PRICING` | Optional per-model prices merged over the built-in table: JSON keyed by `provider/model`, in USD micros per million tokens, e.g. `{"openrouter/meta-llama/llama-3.3-70b-instruct":{"inputMicrosPerMTok":120000,"outputMicrosPerMTok":300000}}`. The gateway refuses to start if it's malformed. |
+| `CORS_ALLOWED_ORIGINS` | Browser origins allowed to call the gateway, comma separated. Set it to the dashboard's URL so the playground can reach the gateway. Empty means no CORS headers. |
+| `GATEWAY_ENABLE_CHAOS` | `true` enables the playground's forced-failure preset (the `x-gateway-chaos` header). Docker Compose turns it on; leave it off in production. |
 
 Every variable the code actually reads is listed, with generation commands, in [`.env.example`](.env.example).
 
@@ -174,9 +185,14 @@ To bypass the response cache for a specific request, send `x-gateway-cache: bypa
 Sign in at `/login` with the `ADMIN_USERNAME`/password you configured. From `/admin`:
 
 - **Virtual Keys** — create a key for a team, scoped to specific aliases, with RPM/TPM limits. The raw secret (`sk-gw-...`) is shown exactly once, at creation — the database only ever stores its hash. Revoke a key and it stops working on the very next request, no gateway restart needed.
+- **Model Aliases** — create an alias and its fallback chain: provider, model, timeout and max-token cap for each target, in the order they're tried (move rows up or down to reorder). Saving an edit writes a new version of the alias rather than changing the old one, and the gateway switches to it immediately.
 - **Circuit Breakers** — see which provider/model targets are currently in cooldown and force-reset one if you know it's recovered.
 
-The **Playground** (`/playground`) streams prompts directly against the gateway from your browser, with toggles for cache bypass and a few chaos presets (burst load, oversized prompt, forced failure) for manually exercising the resilience paths.
+The **Playground** (`/playground`) streams prompts directly against the gateway from your browser (the gateway must list the dashboard's origin in `CORS_ALLOWED_ORIGINS`), with a cache-bypass toggle and three chaos presets for manually exercising the resilience paths:
+
+- **Burst load** sends 20 requests at once and shows how many came back `200` and how many `429`, so you can watch the key's RPM limit work.
+- **Oversized prompt** asks for 999,999 output tokens; the gateway caps it at the target's limit and reserves TPM for the worst case.
+- **Forced upstream failure** makes the gateway fail the alias's first target as if the provider returned `503` before any byte, so the reply has to come from the next target. This needs `GATEWAY_ENABLE_CHAOS=true` on the gateway, and it doesn't trip that target's circuit breaker.
 
 Every admin action — key creation, revocation, alias edits, login attempts — is written to an audit log table in Postgres.
 
@@ -197,14 +213,15 @@ Every admin action — key creation, revocation, alias edits, login attempts —
 pnpm test
 ```
 
-84 automated tests across all four packages, orchestrated by Turborepo, typically finishing in well under a second:
+130 automated tests across five packages, orchestrated by Turborepo, typically finishing in a few seconds:
 
 | Package | Tests | Covers |
 |---|---|---|
 | `packages/contracts` | 18 | Zod schema acceptance/rejection for requests, responses, keys, aliases |
+| `packages/db` | 3 | The usage upsert: conflict target and add-onto-existing counters |
 | `packages/redis-lua` | 11 | Atomic reserve/reconcile/refund against a live Redis, a 50-concurrent-request race test, fail-open usage recording, and cross-window-bucket isolation |
-| `apps/gateway` | 39 | Auth, alias routing, cache-key tenant isolation, quota estimation, circuit breaker state (live Redis) |
-| `apps/dashboard` | 16 | Password hashing, CSRF token generation/comparison, session JWT signing/verification |
+| `apps/gateway` | 76 | Auth, alias routing, cache-key tenant isolation, per-model pricing, usage buffering and retry, tool-call translation for every adapter, CORS, chaos switch, circuit breaker state (live Redis) |
+| `apps/dashboard` | 22 | Password hashing, CSRF token generation/comparison, session JWT signing/verification, alias validation and version selection |
 
 Some tests need a running Redis — point `TEST_REDIS_URL` at one (the Compose stack's Redis works, with its password):
 
