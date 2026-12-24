@@ -2,12 +2,32 @@
 
 import { useState, useRef } from "react";
 
+const BURST_SIZE = 20;
+const OVERSIZED_MAX_TOKENS = 999_999;
+
 const CHAOS_PRESETS = {
-  none: {},
-  burst: { note: "Fire this request 20x rapidly from your own script to test RPM limits" },
-  oversized: { maxTokens: 999999 },
-  forcedFailure: { note: "Point this virtual key's alias at a target with no provider credentials configured" },
+  none: { note: "" },
+  burst: {
+    note: `Sends ${BURST_SIZE} requests at once (cache bypassed) and counts the responses, so you can watch the key's RPM limit turn the extras into 429s.`,
+  },
+  oversized: {
+    note: `Asks for ${OVERSIZED_MAX_TOKENS.toLocaleString("en-US")} output tokens. The gateway caps it at the target's limit and reserves TPM for the worst case.`,
+  },
+  forcedFailure: {
+    note: "Makes the gateway fail the alias's first target as if the provider returned 503, so the reply should come from the next target. Needs GATEWAY_ENABLE_CHAOS=true on the gateway.",
+  },
 } as const;
+
+type ChaosPreset = keyof typeof CHAOS_PRESETS;
+
+function summarizeStatuses(statuses: (number | "network error")[]): string {
+  const counts = new Map<string, number>();
+  for (const s of statuses) counts.set(String(s), (counts.get(String(s)) ?? 0) + 1);
+  return [...counts.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([status, n]) => `${status}: ${n}`)
+    .join(", ");
+}
 
 export default function PlaygroundPage() {
   const [gatewayUrl, setGatewayUrl] = useState("http://localhost:8080");
@@ -15,10 +35,46 @@ export default function PlaygroundPage() {
   const [model, setModel] = useState("chat-fast");
   const [prompt, setPrompt] = useState("");
   const [bypassCache, setBypassCache] = useState(false);
-  const [chaosPreset, setChaosPreset] = useState<keyof typeof CHAOS_PRESETS>("none");
+  const [chaosPreset, setChaosPreset] = useState<ChaosPreset>("none");
   const [output, setOutput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+
+  function requestHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+      ...(bypassCache ? { "x-gateway-cache": "bypass" } : {}),
+      ...extra,
+    };
+  }
+
+  async function runBurst(signal: AbortSignal) {
+    setOutput(`Sending ${BURST_SIZE} requests at once...`);
+    const statuses = await Promise.all(
+      Array.from({ length: BURST_SIZE }, async (_, i) => {
+        try {
+          const res = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: requestHeaders({ "x-gateway-cache": "bypass" }),
+            body: JSON.stringify({
+              model,
+              // A unique suffix keeps every request distinct, so none is
+              // served from cache even if the gateway ignored the header.
+              messages: [{ role: "user", content: `${prompt} (burst ${i + 1})` }],
+              stream: false,
+              max_tokens: 16,
+            }),
+            signal,
+          });
+          return res.status;
+        } catch {
+          return "network error" as const;
+        }
+      }),
+    );
+    setOutput(`Burst of ${BURST_SIZE} finished. Responses by status: ${summarizeStatuses(statuses)}`);
+  }
 
   async function sendPrompt() {
     setOutput("");
@@ -27,21 +83,37 @@ export default function PlaygroundPage() {
     abortRef.current = controller;
 
     try {
+      if (chaosPreset === "burst") {
+        await runBurst(controller.signal);
+        return;
+      }
+
       const response = await fetch(`${gatewayUrl}/v1/chat/completions`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-          ...(bypassCache ? { "x-gateway-cache": "bypass" } : {}),
-        },
+        headers: requestHeaders(chaosPreset === "forcedFailure" ? { "x-gateway-chaos": "fail-first-target" } : {}),
         body: JSON.stringify({
           model,
           messages: [{ role: "user", content: prompt }],
           stream: true,
-          ...(chaosPreset === "oversized" ? { max_tokens: CHAOS_PRESETS.oversized.maxTokens } : {}),
+          ...(chaosPreset === "oversized" ? { max_tokens: OVERSIZED_MAX_TOKENS } : {}),
         }),
         signal: controller.signal,
       });
+
+      if (chaosPreset === "forcedFailure") {
+        const applied = response.headers.get("x-gateway-chaos") === "forced-failure-applied";
+        setOutput(
+          applied
+            ? "[first target failed on purpose; this reply comes from the next target]\n"
+            : "[the gateway ignored the forced failure: set GATEWAY_ENABLE_CHAOS=true on it]\n",
+        );
+      }
+
+      if (!response.ok) {
+        const body = await response.text().catch(() => "");
+        setOutput((prev) => `${prev}HTTP ${response.status}${body ? `: ${body}` : ""}`);
+        return;
+      }
 
       if (!response.body) {
         setOutput("No response body (request may have failed before streaming started).");
@@ -127,7 +199,7 @@ export default function PlaygroundPage() {
             Chaos preset:
             <select
               value={chaosPreset}
-              onChange={(e) => setChaosPreset(e.target.value as keyof typeof CHAOS_PRESETS)}
+              onChange={(e) => setChaosPreset(e.target.value as ChaosPreset)}
               className="rounded border px-1 py-0.5"
             >
               <option value="none">None</option>
@@ -138,11 +210,7 @@ export default function PlaygroundPage() {
           </label>
         </div>
 
-        {chaosPreset !== "none" && (
-          <p className="text-xs text-amber-600">
-            {"note" in CHAOS_PRESETS[chaosPreset] ? (CHAOS_PRESETS[chaosPreset] as { note: string }).note : null}
-          </p>
-        )}
+        {chaosPreset !== "none" && <p className="text-xs text-amber-600">{CHAOS_PRESETS[chaosPreset].note}</p>}
 
         <div className="flex gap-2">
           <button
@@ -150,7 +218,7 @@ export default function PlaygroundPage() {
             disabled={streaming || !apiKey || !prompt}
             className="rounded bg-black px-3 py-2 text-white disabled:opacity-50"
           >
-            {streaming ? "Streaming..." : "Send"}
+            {streaming ? (chaosPreset === "burst" ? "Sending..." : "Streaming...") : chaosPreset === "burst" ? `Send ${BURST_SIZE}` : "Send"}
           </button>
           {streaming && (
             <button onClick={abort} className="rounded border px-3 py-2">

@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "usage_rollups_bucket_dims_idx" ON "usage_rollups" USING btree ("bucket_start","team_id","key_id","provider","model");

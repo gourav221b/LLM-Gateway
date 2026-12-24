@@ -7,6 +7,7 @@ import {
   timestamp,
   bigint,
   primaryKey,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 export const teams = pgTable("teams", {
@@ -54,6 +55,10 @@ export const aliasTargets = pgTable("alias_targets", {
   maxTokensCap: integer("max_tokens_cap").notNull(),
 });
 
+// One row per (minute bucket, team, key, provider, model). The gateway
+// aggregates usage in memory and flushes it here in the background; the
+// unique index lets each flush add onto an existing bucket row with
+// INSERT ... ON CONFLICT DO UPDATE instead of writing duplicate rows.
 export const usageRollups = pgTable("usage_rollups", {
   id: text("id").primaryKey(),
   bucketStart: timestamp("bucket_start", { withTimezone: true }).notNull(),
@@ -71,7 +76,15 @@ export const usageRollups = pgTable("usage_rollups", {
   costUsdMicros: bigint("cost_usd_micros", { mode: "number" }).notNull().default(0),
   cacheHits: integer("cache_hits").notNull().default(0),
   failovers: integer("failovers").notNull().default(0),
-});
+}, (table) => [
+  uniqueIndex("usage_rollups_bucket_dims_idx").on(
+    table.bucketStart,
+    table.teamId,
+    table.keyId,
+    table.provider,
+    table.model,
+  ),
+]);
 
 export const auditLog = pgTable("audit_log", {
   id: text("id").primaryKey(),

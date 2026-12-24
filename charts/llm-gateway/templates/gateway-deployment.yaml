@@ -36,6 +36,14 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "{{ .Values.env.otelExporterOtlpEndpoint }}"
             {{- end }}
+            {{- if .Values.env.corsAllowedOrigins }}
+            - name: CORS_ALLOWED_ORIGINS
+              value: {{ .Values.env.corsAllowedOrigins | quote }}
+            {{- end }}
+            {{- if .Values.env.modelPricing }}
+            - name: MODEL_PRICING
+              value: {{ .Values.env.modelPricing | toJson | quote }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

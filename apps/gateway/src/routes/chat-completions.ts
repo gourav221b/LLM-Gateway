@@ -6,9 +6,11 @@ import { authenticate, type SnapshotStore } from "../auth/snapshot.js";
 import { resolveTargets } from "../routing/resolve.js";
 import { computeCacheKey, createExactMatchCache, shouldBypassCache } from "../cache/exact-match.js";
 import { createCircuitBreaker } from "../resilience/circuit-breaker.js";
-import { estimateCostMicros, estimateInputTokens } from "../quota/estimate.js";
+import { costMicros, createPriceBook, estimateInputTokens, type PriceBook, type TokenUsage } from "../quota/estimate.js";
 import { adapterRegistry } from "../adapters/registry.js";
-import type { DispatchContext, DispatchError } from "../adapters/types.js";
+import type { DispatchContext, DispatchError, StreamUsage } from "../adapters/types.js";
+import type { UsageRecorder } from "../usage/recorder.js";
+import { chaosEnabledFromEnv, wantsForcedFailure, CHAOS_HEADER } from "../resilience/chaos.js";
 import { startSse, writeSseChunk, endSse } from "../streaming/sse.js";
 import { getTracer } from "../telemetry/otel.js";
 
@@ -24,14 +26,36 @@ function isDispatchError(err: unknown): err is DispatchError {
   return typeof err === "object" && err !== null && "kind" in err;
 }
 
-export function registerChatCompletionsRoute(
-  app: FastifyInstance,
-  deps: { redis: Redis; snapshotStore: SnapshotStore },
-): void {
+export interface ChatCompletionsDeps {
+  redis: Redis;
+  snapshotStore: SnapshotStore;
+  /** Per-model prices; defaults to the built-in price table. */
+  priceBook?: PriceBook;
+  /** Durable usage history; when absent, usage is only tracked in Redis. */
+  usageRecorder?: UsageRecorder;
+  /** Honor the x-gateway-chaos test header. Off unless GATEWAY_ENABLE_CHAOS=true. */
+  chaosEnabled?: boolean;
+}
+
+export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatCompletionsDeps): void {
+  const priceBook = deps.priceBook ?? createPriceBook();
+  const chaosEnabled = deps.chaosEnabled ?? chaosEnabledFromEnv();
+  const warnedFallbackPrices = new Set<string>();
   const rateLimitScripts = createRateLimitScripts();
   const circuitBreaker = createCircuitBreaker(deps.redis);
   const cache = createExactMatchCache(deps.redis);
   const tracer = getTracer();
+
+  function priceFor(provider: string, model: string, log: FastifyRequest["log"]) {
+    if (priceBook.isFallback(provider, model)) {
+      const key = `${provider}/${model}`;
+      if (!warnedFallbackPrices.has(key)) {
+        warnedFallbackPrices.add(key);
+        log.warn({ provider, model }, "no price configured for model, using the conservative fallback rate (set MODEL_PRICING)");
+      }
+    }
+    return priceBook.priceFor(provider, model);
+  }
 
   app.post("/v1/chat/completions", async (request: FastifyRequest, reply: FastifyReply) => {
     return tracer.startActiveSpan("chat.completions", async (span) => {
@@ -61,6 +85,14 @@ export function registerChatCompletionsRoute(
         if (!chatRequest.stream && !bypassCache) {
           const cached = await cache.get(cacheKey);
           if (cached) {
+            const servedBy = resolved.targets.find((t) => t.model === cached.model);
+            deps.usageRecorder?.record({
+              teamId: team.id,
+              keyId: virtualKey.id,
+              provider: servedBy?.provider ?? "cache",
+              model: cached.model,
+              cacheHits: 1,
+            });
             reply.header("x-gateway-cache", "HIT");
             return reply.send(cached);
           }
@@ -89,9 +121,31 @@ export function registerChatCompletionsRoute(
         let lastDispatchError: DispatchError | undefined;
         let firstByteFlushed = false;
 
-        for (const target of eligibleTargets) {
-          const estimatedTotalTokens = estimatedInputTokens + Math.min(chatRequest.max_tokens ?? target.maxTokensCap, target.maxTokensCap);
-          const estimatedCostMicros = estimateCostMicros(target.provider, estimatedTotalTokens);
+        // Test-only failure injection: makes the first eligible target fail
+        // as if the provider had returned 503 before any byte, so failover
+        // can be exercised on demand. Ignored unless GATEWAY_ENABLE_CHAOS is
+        // set, so it can never be triggered against a production gateway.
+        const forceFirstTargetFailure = chaosEnabled && wantsForcedFailure(request.headers[CHAOS_HEADER]);
+        if (forceFirstTargetFailure) reply.raw.setHeader(CHAOS_HEADER, "forced-failure-applied");
+
+        for (const [attemptIndex, target] of eligibleTargets.entries()) {
+          const price = priceFor(target.provider, target.model, request.log);
+          const estimatedOutputTokens = Math.min(chatRequest.max_tokens ?? target.maxTokensCap, target.maxTokensCap);
+          const estimatedTotalTokens = estimatedInputTokens + estimatedOutputTokens;
+          const estimatedUsage: TokenUsage = { promptTokens: estimatedInputTokens, completionTokens: estimatedOutputTokens };
+          const estimatedCostMicros = costMicros(price, estimatedUsage);
+
+          const recordUsage = (usage: TokenUsage, cost: number) =>
+            deps.usageRecorder?.record({
+              teamId: team.id,
+              keyId: virtualKey.id,
+              provider: target.provider,
+              model: target.model,
+              requests: 1,
+              inputTokens: usage.promptTokens,
+              outputTokens: usage.completionTokens,
+              costUsdMicros: cost,
+            });
 
           // Computed once per attempt and reused for every reserve/
           // reconcile/refund call below -- recomputing it independently
@@ -145,9 +199,13 @@ export function registerChatCompletionsRoute(
           // mid-stream failure (caught below, after firstByteFlushed is
           // already true) can still settle with the best information
           // available, rather than silently never reconciling at all.
-          let streamActualTokens = estimatedTotalTokens;
+          let streamUsage: StreamUsage = { ...estimatedUsage, totalTokens: estimatedTotalTokens };
 
           try {
+            if (forceFirstTargetFailure && attemptIndex === 0) {
+              throw { kind: "pre_byte_error", status: 503, chaos: true } satisfies DispatchError & { chaos: true };
+            }
+
             const adapter = adapterRegistry[target.provider];
 
             if (chatRequest.stream) {
@@ -157,7 +215,7 @@ export function registerChatCompletionsRoute(
                   firstByteFlushed = true;
                 }
                 writeSseChunk(reply, chunk.raw);
-                if (chunk.usage) streamActualTokens = chunk.usage.totalTokens;
+                if (chunk.usage) streamUsage = chunk.usage;
               }
               responseFinished = true;
               endSse(reply);
@@ -175,15 +233,17 @@ export function registerChatCompletionsRoute(
                 windowSeconds: RPM_TPM_WINDOW_SECONDS,
                 budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
                 estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
-                actualTokens: streamActualTokens,
+                actualTokens: streamUsage.totalTokens,
                 estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
-                actualCostMicros: estimateCostMicros(target.provider, streamActualTokens),
+                actualCostMicros: costMicros(price, streamUsage),
               });
+              recordUsage(streamUsage, costMicros(price, streamUsage));
               return;
             }
 
             const result = await adapter.dispatchJson(dispatchCtx);
             await circuitBreaker.recordSuccess(target.provider, target.model);
+            const resultCostMicros = costMicros(price, result.usage);
 
             await rateLimitScripts.reconcile(deps.redis, {
               virtualKeyId: virtualKey.id,
@@ -195,8 +255,9 @@ export function registerChatCompletionsRoute(
               estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
               actualTokens: result.usage.totalTokens,
               estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
-              actualCostMicros: estimateCostMicros(target.provider, result.usage.totalTokens),
+              actualCostMicros: resultCostMicros,
             });
+            recordUsage(result.usage, resultCostMicros);
 
             const responseBody = {
               id: `chatcmpl-${Date.now()}`,
@@ -206,7 +267,11 @@ export function registerChatCompletionsRoute(
               choices: [
                 {
                   index: 0,
-                  message: { role: "assistant" as const, content: result.content },
+                  message: {
+                    role: "assistant" as const,
+                    content: result.content,
+                    ...(result.toolCalls ? { tool_calls: result.toolCalls } : {}),
+                  },
                   finish_reason: result.finishReason as "stop" | "length" | "tool_calls" | "content_filter",
                 },
               ],
@@ -238,10 +303,11 @@ export function registerChatCompletionsRoute(
                 windowSeconds: RPM_TPM_WINDOW_SECONDS,
                 budgetWindowSeconds: BUDGET_WINDOW_SECONDS,
                 estimatedTokens: reservationHeld ? estimatedTotalTokens : 0,
-                actualTokens: streamActualTokens,
+                actualTokens: streamUsage.totalTokens,
                 estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
-                actualCostMicros: estimateCostMicros(target.provider, streamActualTokens),
+                actualCostMicros: costMicros(price, streamUsage),
               });
+              recordUsage(streamUsage, costMicros(price, streamUsage));
               return;
             }
 
@@ -266,6 +332,7 @@ export function registerChatCompletionsRoute(
                 estimatedCostMicros: reservationHeld ? estimatedCostMicros : 0,
                 actualCostMicros: estimatedCostMicros,
               });
+              recordUsage(estimatedUsage, estimatedCostMicros);
               responseFinished = true;
               return;
             }
@@ -284,9 +351,25 @@ export function registerChatCompletionsRoute(
               });
             }
 
+            // Counted on the target that failed, and only when another
+            // target is left to take over the request.
+            if (attemptIndex < eligibleTargets.length - 1) {
+              deps.usageRecorder?.record({
+                teamId: team.id,
+                keyId: virtualKey.id,
+                provider: target.provider,
+                model: target.model,
+                failovers: 1,
+              });
+            }
+
             if (isDispatchError(err) && err.kind === "pre_byte_error") {
               lastDispatchError = err;
-              await circuitBreaker.recordFailure(target.provider, target.model, err.retryAfterSeconds);
+              // An injected chaos failure says nothing about the provider's
+              // health, so it must not open a real circuit breaker.
+              if (!("chaos" in err)) {
+                await circuitBreaker.recordFailure(target.provider, target.model, err.retryAfterSeconds);
+              }
               continue;
             }
 

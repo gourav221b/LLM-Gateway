@@ -64,6 +64,13 @@ services:
       GEMINI_BASE_URL: http://mock-llm:9090
       GEMINI_API_KEY: ${GEMINI_API_KEY:-local-dev-unused}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
+      # Lets the dashboard's playground (another origin) call the gateway
+      # from the browser.
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      # Local stack only: enables the playground's "forced upstream failure"
+      # preset. Never enable this on a production gateway.
+      GATEWAY_ENABLE_CHAOS: "true"
+      MODEL_PRICING: ${MODEL_PRICING:-}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

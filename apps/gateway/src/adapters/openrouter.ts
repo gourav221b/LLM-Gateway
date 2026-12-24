@@ -1,5 +1,6 @@
 import { Pool } from "undici";
 import type { ProviderAdapter, DispatchContext, AdapterStreamChunk, DispatchError } from "./types.js";
+import { buildOpenAiCompatibleBody, fromOpenAiCompletion } from "./openai-compat.js";
 
 const OPENROUTER_BASE_URL = process.env.OPENROUTER_BASE_URL ?? "https://openrouter.ai";
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY ?? "";
@@ -14,21 +15,6 @@ function toDispatchError(statusCode: number, headers: Record<string, string | st
     status: statusCode,
     ...(retryAfterSeconds !== undefined && !Number.isNaN(retryAfterSeconds) ? { retryAfterSeconds } : {}),
   };
-}
-
-function buildBody(ctx: DispatchContext, stream: boolean): string {
-  return JSON.stringify({
-    model: ctx.model,
-    messages: ctx.request.messages,
-    stream,
-    // Only meaningful when stream is true; see groq.ts for why this matters
-    // for quota reconciliation accuracy.
-    ...(stream ? { stream_options: { include_usage: true } } : {}),
-    max_tokens: Math.min(ctx.request.max_tokens ?? ctx.maxTokensCap, ctx.maxTokensCap),
-    temperature: ctx.request.temperature,
-    top_p: ctx.request.top_p,
-    stop: ctx.request.stop,
-  });
 }
 
 interface StreamChunkPayload {
@@ -46,7 +32,7 @@ export const openrouterAdapter: ProviderAdapter = {
         "content-type": "application/json",
         authorization: `Bearer ${OPENROUTER_API_KEY}`,
       },
-      body: buildBody(ctx, true),
+      body: buildOpenAiCompatibleBody(ctx, true),
       signal: ctx.signal,
     });
 
@@ -95,7 +81,7 @@ export const openrouterAdapter: ProviderAdapter = {
         "content-type": "application/json",
         authorization: `Bearer ${OPENROUTER_API_KEY}`,
       },
-      body: buildBody(ctx, false),
+      body: buildOpenAiCompatibleBody(ctx, false),
       signal: ctx.signal,
     });
 
@@ -103,24 +89,6 @@ export const openrouterAdapter: ProviderAdapter = {
       throw toDispatchError(response.statusCode, response.headers);
     }
 
-    const json = (await response.body.json()) as {
-      choices: { message: { content: string }; finish_reason: string }[];
-      usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
-    };
-
-    const choice = json.choices[0];
-    if (!choice) {
-      throw { kind: "mid_stream_error", message: "empty choices from provider" } satisfies DispatchError;
-    }
-
-    return {
-      content: choice.message.content,
-      finishReason: choice.finish_reason,
-      usage: {
-        promptTokens: json.usage.prompt_tokens,
-        completionTokens: json.usage.completion_tokens,
-        totalTokens: json.usage.total_tokens,
-      },
-    };
+    return fromOpenAiCompletion((await response.body.json()) as Parameters<typeof fromOpenAiCompletion>[0]);
   },
 };
