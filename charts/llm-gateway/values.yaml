@@ -9,7 +9,15 @@ gateway:
     enabled: true
     minReplicas: 2
     maxReplicas: 10
+    # CPU is a weak signal for an I/O-bound proxy -- most of a gateway pod's
+    # time is spent awaiting upstreams, not burning CPU. Scrape /metrics and
+    # scale on gateway_request_latency_seconds or in-flight requests via a
+    # custom-metrics adapter once you have one; CPU is the portable default.
     targetCPUUtilizationPercentage: 70
+  metrics:
+    # Adds prometheus.io/* scrape annotations to the pod. The endpoint is
+    # unauthenticated: keep it off any public ingress.
+    enabled: true
 
 dashboard:
   image:
@@ -28,6 +36,15 @@ migration:
   image:
     repository: llm-gateway/db-migrate
     tag: latest
+
+# Embedding-similarity cache. Off by default: a false positive returns a
+# confident answer to a question nobody asked, which is worse than a miss.
+# Tune the threshold against your own traffic before enabling it.
+semanticCache:
+  enabled: false
+  threshold: "0.95"
+  embeddingBaseUrl: ""
+  embeddingModel: "text-embedding-3-small"
 
 env:
   databaseUrl: ""
