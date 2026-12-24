@@ -7,7 +7,7 @@ import {
   timestamp,
   bigint,
   primaryKey,
-  uniqueIndex,
+  unique,
 } from "drizzle-orm/pg-core";
 
 export const teams = pgTable("teams", {
@@ -53,38 +53,45 @@ export const aliasTargets = pgTable("alias_targets", {
   priority: integer("priority").notNull(),
   timeoutMs: integer("timeout_ms").notNull(),
   maxTokensCap: integer("max_tokens_cap").notNull(),
+  // Nullable: an untiered target routes by priority exactly as before, so
+  // every alias written before intent routing existed keeps working.
+  tier: text("tier", { enum: ["cheap", "standard", "deep"] }),
 });
 
-// One row per (minute bucket, team, key, provider, model). The gateway
-// aggregates usage in memory and flushes it here in the background; the
-// unique index lets each flush add onto an existing bucket row with
-// INSERT ... ON CONFLICT DO UPDATE instead of writing duplicate rows.
-export const usageRollups = pgTable("usage_rollups", {
-  id: text("id").primaryKey(),
-  bucketStart: timestamp("bucket_start", { withTimezone: true }).notNull(),
-  teamId: text("team_id")
-    .notNull()
-    .references(() => teams.id),
-  keyId: text("key_id")
-    .notNull()
-    .references(() => apiKeys.id),
-  provider: text("provider").notNull(),
-  model: text("model").notNull(),
-  requestCount: integer("request_count").notNull().default(0),
-  inputTokens: integer("input_tokens").notNull().default(0),
-  outputTokens: integer("output_tokens").notNull().default(0),
-  costUsdMicros: bigint("cost_usd_micros", { mode: "number" }).notNull().default(0),
-  cacheHits: integer("cache_hits").notNull().default(0),
-  failovers: integer("failovers").notNull().default(0),
-}, (table) => [
-  uniqueIndex("usage_rollups_bucket_dims_idx").on(
-    table.bucketStart,
-    table.teamId,
-    table.keyId,
-    table.provider,
-    table.model,
-  ),
-]);
+export const usageRollups = pgTable(
+  "usage_rollups",
+  {
+    id: text("id").primaryKey(),
+    bucketStart: timestamp("bucket_start", { withTimezone: true }).notNull(),
+    teamId: text("team_id")
+      .notNull()
+      .references(() => teams.id),
+    keyId: text("key_id")
+      .notNull()
+      .references(() => apiKeys.id),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    requestCount: integer("request_count").notNull().default(0),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    costUsdMicros: bigint("cost_usd_micros", { mode: "number" }).notNull().default(0),
+    cacheHits: integer("cache_hits").notNull().default(0),
+    failovers: integer("failovers").notNull().default(0),
+  },
+  // The gateway upserts into this table on a timer; without a unique key on
+  // the rollup dimensions, a retried or concurrent flush from a second
+  // replica would insert duplicate rows for the same minute instead of
+  // summing into the existing one.
+  (table) => [
+    unique("usage_rollups_bucket_key").on(
+      table.bucketStart,
+      table.teamId,
+      table.keyId,
+      table.provider,
+      table.model,
+    ),
+  ],
+);
 
 export const auditLog = pgTable("audit_log", {
   id: text("id").primaryKey(),

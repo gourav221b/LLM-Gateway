@@ -1,0 +1,17 @@
+      bucket_start      |   team_id   |  provider  |    model    | request_count | input_tokens | output_tokens | cost_usd_micros | cache_hits | failovers 
+------------------------+-------------+------------+-------------+---------------+--------------+---------------+-----------------+------------+-----------
+ 2026-12-24 05:39:00+00 | team-verify | cache      | smart       |             5 |            0 |             0 |               0 |          5 |         0
+ 2026-12-24 05:39:00+00 | team-verify | groq       | cheap-model |             9 |           90 |            38 |              91 |          0 |         0
+ 2026-12-24 05:39:00+00 | team-verify | groq       | deep-model  |             1 |           10 |             8 |              13 |          0 |         0
+ 2026-12-24 05:40:00+00 | team-verify | groq       | live-model  |             1 |           10 |             4 |              10 |          0 |         1
+ 2026-12-24 05:41:00+00 | team-verify | openrouter | flaky-model |             1 |           10 |             3 |              19 |          0 |         0
+ 2026-12-24 05:42:00+00 | team-verify | groq       | cheap-model |             1 |           10 |             6 |              11 |          0 |         0
+ 2026-12-24 05:42:00+00 | team-verify | groq       | cheap-model |            20 |          200 |            80 |             200 |          0 |         0
+ 2026-12-24 05:43:00+00 | team-verify | groq       | cheap-model |             1 |           10 |             6 |              11 |          0 |         0
+ 2026-12-24 05:43:00+00 | team-verify | groq       | deep-model  |             1 |           10 |            11 |              15 |          0 |         0
+ 2026-12-24 05:44:00+00 | team-tiny   | groq       | cheap-model |            12 |          120 |            48 |             120 |          0 |         0
+ 2026-12-24 05:45:00+00 | team-bench  | groq       | bench-model |         76939 |       769390 |        384695 |          769390 |          0 |         0
+ 2026-12-24 05:46:00+00 | team-bench  | groq       | bench-model |         26836 |       268360 |        134180 |          268360 |          0 |         0
+ 2026-12-24 05:47:00+00 | team-bench  | groq       | bench-model |        111225 |      1112250 |        556125 |         1112250 |          0 |         0
+(13 rows)
+

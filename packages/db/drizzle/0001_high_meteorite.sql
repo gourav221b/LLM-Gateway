@@ -1,0 +1,1 @@
+ALTER TABLE "usage_rollups" ADD CONSTRAINT "usage_rollups_bucket_key" UNIQUE("bucket_start","team_id","key_id","provider","model");

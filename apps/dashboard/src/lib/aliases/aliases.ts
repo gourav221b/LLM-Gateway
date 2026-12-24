@@ -17,6 +17,8 @@ export const aliasTargetInputSchema = z.object({
   priority: z.number().int().nonnegative(),
   timeoutMs: z.number().int().min(1_000).max(600_000),
   maxTokensCap: z.number().int().positive().max(1_000_000),
+  // Optional: omit it and the target is routed purely by priority.
+  tier: z.enum(["cheap", "standard", "deep"]).optional(),
 });
 
 export const aliasInputSchema = z
@@ -55,6 +57,7 @@ export interface AliasTargetRow {
   priority: number;
   timeoutMs: number;
   maxTokensCap: number;
+  tier?: "cheap" | "standard" | "deep" | null;
 }
 
 export interface AliasView {

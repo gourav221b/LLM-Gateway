@@ -1,13 +1,21 @@
 import { Redis } from "ioredis";
-import { createDbClient, upsertUsageRollups } from "@llm-gateway/db";
+import { createDbClient } from "@llm-gateway/db";
 import { buildServer } from "./server.js";
 import { SnapshotStore } from "./auth/snapshot.js";
 import { SnapshotLoader } from "./auth/loader.js";
 import { initTelemetry } from "./telemetry/otel.js";
-import { createPriceBook, parseModelPricing } from "./quota/estimate.js";
-import { UsageRecorder } from "./usage/recorder.js";
+import { createMetrics } from "./telemetry/metrics.js";
+import { createUsageRecorder } from "./usage/recorder.js";
+import { createSemanticCache, semanticConfigFromEnv } from "./cache/semantic.js";
+import { createEmbedder } from "./cache/embedder.js";
+import { createExactMatchCache } from "./cache/exact-match.js";
+import { configureRates, parseModelPricing } from "./quota/estimate.js";
 
 initTelemetry();
+
+// Fails fast on a malformed MODEL_PRICING, or one that breaks the
+// fail-closed pricing invariant, rather than mispricing traffic.
+configureRates(parseModelPricing(process.env.MODEL_PRICING));
 
 const redisUrl = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
 const databaseUrl = process.env.DATABASE_URL;
@@ -19,21 +27,48 @@ const redis = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
 const db = createDbClient(databaseUrl);
 const snapshotStore = new SnapshotStore();
 
-// Fails fast on a malformed MODEL_PRICING rather than mispricing traffic.
-const priceBook = createPriceBook(parseModelPricing(process.env.MODEL_PRICING));
+// Built before the server so the recorder and semantic cache can share the
+// same registry the /metrics route renders.
+const metrics = createMetrics();
 
-const usageRecorder = new UsageRecorder({
-  sink: (rows) => upsertUsageRollups(db, rows),
-  // Uses the Fastify logger created just below; the recorder only logs while
-  // flushing, which can't happen before usageRecorder.start().
-  logger: {
-    warn: (obj, msg) => app.log.warn(obj, msg),
-    error: (obj, msg) => app.log.error(obj, msg),
-  },
-  flushIntervalMs: Number(process.env.USAGE_FLUSH_INTERVAL_MS ?? 10_000),
+const usage = createUsageRecorder({ db, logger: console, metrics });
+
+// Semantic caching stays off unless both the flag and an embedding
+// endpoint are configured -- a half-configured one must not silently
+// degrade into "every lookup throws and is swallowed".
+// Assigned once the server exists. A direct `app.log` reference inside the
+// callback below would hit the temporal dead zone -- `app` is declared
+// later, and optional chaining does not rescue a const in its TDZ.
+let logSemanticError: (err: unknown) => void = (err) => console.warn("semantic cache error", err);
+
+const semanticConfig = semanticConfigFromEnv();
+const embed = createEmbedder();
+const exactCache = createExactMatchCache(redis);
+const semanticCache =
+  semanticConfig.enabled && embed
+    ? createSemanticCache({
+        redis,
+        config: semanticConfig,
+        embed,
+        getResponse: (key) => exactCache.get(key),
+        onError: (err) => logSemanticError(err),
+      })
+    : undefined;
+if (semanticConfig.enabled && !embed) {
+  console.warn("SEMANTIC_CACHE_ENABLED is set but EMBEDDING_BASE_URL is not; semantic cache disabled");
+}
+
+const { app, readiness } = buildServer({
+  redis,
+  snapshotStore,
+  metrics,
+  usage,
+  // Spread rather than passed as undefined: exactOptionalPropertyTypes
+  // distinguishes "absent" from "explicitly undefined".
+  ...(semanticCache ? { semanticCache } : {}),
 });
 
-const { app, readiness } = buildServer({ redis, snapshotStore, priceBook, usageRecorder });
+logSemanticError = (err) => app.log.warn({ err }, "semantic cache error, treated as a miss");
 
 const snapshotLoader = new SnapshotLoader({
   db,
@@ -47,7 +82,7 @@ const host = process.env.HOST ?? "0.0.0.0";
 
 await app.listen({ port, host });
 await snapshotLoader.start();
-usageRecorder.start();
+usage.start();
 readiness.ready = true;
 
 let shuttingDown = false;
@@ -61,9 +96,9 @@ async function shutdown(signal: string): Promise<void> {
   try {
     await snapshotLoader.stop();
     await app.close();
-    // After app.close() so usage from requests that drained during shutdown
-    // is included in the final write.
-    await usageRecorder.stop();
+    // After app.close() so in-flight requests have recorded their usage,
+    // and before the Redis/process teardown that would lose the buffer.
+    await usage.stop();
     redis.disconnect();
     app.log.info("shutdown complete");
     process.exit(0);

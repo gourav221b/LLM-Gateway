@@ -1,5 +1,5 @@
 {
-  "id": "a0fbe94c-f350-4593-8e6d-74af7dbabe1d",
+  "id": "3c0b61a6-d1f5-40a1-b8f3-2b6fa6ce449a",
   "prevId": "2f209b78-456d-4104-9b78-19aaeb9b7ff9",
   "version": "7",
   "dialect": "postgresql",
@@ -392,47 +392,7 @@
           "default": 0
         }
       },
-      "indexes": {
-        "usage_rollups_bucket_dims_idx": {
-          "name": "usage_rollups_bucket_dims_idx",
-          "columns": [
-            {
-              "expression": "bucket_start",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "team_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "key_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "provider",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "model",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "usage_rollups_team_id_teams_id_fk": {
           "name": "usage_rollups_team_id_teams_id_fk",
@@ -462,7 +422,19 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "usage_rollups_bucket_key": {
+          "name": "usage_rollups_bucket_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "bucket_start",
+            "team_id",
+            "key_id",
+            "provider",
+            "model"
+          ]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false

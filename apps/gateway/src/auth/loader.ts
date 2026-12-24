@@ -1,6 +1,6 @@
 import type { DbClient } from "@llm-gateway/db";
 import { apiKeys, teams, modelAliases, aliasTargets } from "@llm-gateway/db";
-import type { VirtualKey, ModelAlias } from "@llm-gateway/contracts";
+import type { VirtualKey, ModelAlias, AliasTarget } from "@llm-gateway/contracts";
 import type { Redis } from "ioredis";
 import { buildSnapshot, SnapshotStore, type Team } from "./snapshot.js";
 
@@ -56,12 +56,15 @@ async function fetchSnapshotData(
       const targets = targetRows
         .filter((t) => t.alias === row.alias && t.aliasVersion === row.version)
         .sort((a, b) => a.priority - b.priority)
-        .map((t) => ({
+        .map((t): AliasTarget => ({
           provider: t.provider,
           model: t.model,
           priority: t.priority,
           timeoutMs: t.timeoutMs,
           maxTokensCap: t.maxTokensCap,
+          // Spread rather than set to undefined: exactOptionalPropertyTypes
+          // treats an explicit undefined as a different type than absent.
+          ...(t.tier ? { tier: t.tier } : {}),
         }));
 
       return {

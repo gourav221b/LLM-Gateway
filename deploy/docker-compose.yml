@@ -64,6 +64,14 @@ services:
       GEMINI_BASE_URL: http://mock-llm:9090
       GEMINI_API_KEY: ${GEMINI_API_KEY:-local-dev-unused}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
+      # Semantic cache: off unless you set both of these. Any OpenAI-compatible
+      # /v1/embeddings endpoint works -- a local Ollama on the host
+      # (host.docker.internal:11434) serves that shape directly.
+      SEMANTIC_CACHE_ENABLED: ${SEMANTIC_CACHE_ENABLED:-false}
+      SEMANTIC_CACHE_THRESHOLD: ${SEMANTIC_CACHE_THRESHOLD:-0.95}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
       # Lets the dashboard's playground (another origin) call the gateway
       # from the browser.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}

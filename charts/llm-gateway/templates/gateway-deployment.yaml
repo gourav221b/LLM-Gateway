@@ -13,6 +13,14 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-gateway
+      {{- if .Values.gateway.metrics.enabled }}
+      annotations:
+        # Scraped in-cluster only. /metrics is unauthenticated, so it must
+        # not be routed through a public ingress.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "{{ .Values.gateway.port }}"
+        prometheus.io/path: "/metrics"
+      {{- end }}
     spec:
       terminationGracePeriodSeconds: 60
       containers:
@@ -35,6 +43,16 @@ spec:
             {{- if .Values.env.otelExporterOtlpEndpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "{{ .Values.env.otelExporterOtlpEndpoint }}"
+            {{- end }}
+            {{- if .Values.semanticCache.enabled }}
+            - name: SEMANTIC_CACHE_ENABLED
+              value: "true"
+            - name: SEMANTIC_CACHE_THRESHOLD
+              value: "{{ .Values.semanticCache.threshold }}"
+            - name: EMBEDDING_BASE_URL
+              value: "{{ .Values.semanticCache.embeddingBaseUrl }}"
+            - name: EMBEDDING_MODEL
+              value: "{{ .Values.semanticCache.embeddingModel }}"
             {{- end }}
             {{- if .Values.env.corsAllowedOrigins }}
             - name: CORS_ALLOWED_ORIGINS

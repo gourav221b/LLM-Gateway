@@ -1,0 +1,1 @@
+ALTER TABLE "alias_targets" ADD COLUMN "tier" text;
