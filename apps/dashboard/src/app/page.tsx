@@ -29,7 +29,7 @@ const STEPS = [
 
 export default function Home() {
   return (
-    <main style={{ maxWidth: 680, margin: "0 auto", padding: "72px 24px" }}>
+    <main style={{ maxWidth: 620, margin: "0 auto", padding: "clamp(48px, 12vh, 112px) 24px" }}>
       <h1 style={{ fontSize: 26 }}>LLM Gateway</h1>
       <p style={{ color: "var(--text-dim)", marginTop: 8, maxWidth: "62ch" }}>
         One OpenAI-compatible endpoint in front of Groq, OpenRouter and Gemini, with per-key rate

@@ -45,8 +45,17 @@ interface Circuit {
   cooldownSecondsRemaining: number;
 }
 
-const usd = (micros: number): string =>
-  `$${(micros / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+/**
+ * Never renders a non-zero budget as "$0": a sub-cent budget shown as zero
+ * reads as "broken team" when it is actually just tiny. Falls back to the
+ * micro count once two decimals would round the value away.
+ */
+const usd = (micros: number): string => {
+  if (micros === 0) return "$0";
+  const dollars = micros / 1_000_000;
+  if (dollars < 0.01) return `${micros.toLocaleString()} micros`;
+  return `$${dollars.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+};
 
 /** Surfaces why a write failed instead of silently doing nothing. */
 async function errorFrom(res: Response): Promise<string> {
@@ -120,12 +129,15 @@ export function TeamsPanel({ teams, reload }: { teams: Team[]; reload: () => Pro
                 id="team-budget"
                 className="field"
                 type="number"
-                min="0"
+                min="1"
                 step="1"
                 value={budget}
                 onChange={(e) => setBudget(e.target.value)}
               />
-              <p className="hint">Tracked in integer micros. 0 means no limit.</p>
+              <p className="hint">
+                Tracked as integer micros, never floats. Must be above zero — the gateway compares
+                spend against this on every request, so a budget of 0 would reject all of them.
+              </p>
             </div>
             <div>
               <label className="label" htmlFor="team-failmode">When the budget runs out</label>
@@ -149,7 +161,7 @@ export function TeamsPanel({ teams, reload }: { teams: Team[]; reload: () => Pro
           {error && <p className="notice notice-fault">{error}</p>}
 
           <div>
-            <button className="btn btn-primary" onClick={() => void create()} disabled={saving || !id || !name}>
+            <button className="btn btn-primary" onClick={() => void create()} disabled={saving || !id || !name || Number(budget) <= 0}>
               {saving ? "Creating…" : "Create team"}
             </button>
           </div>
@@ -180,7 +192,13 @@ export function TeamsPanel({ teams, reload }: { teams: Team[]; reload: () => Pro
                   <td className="mono">{t.id}</td>
                   <td>{t.name}</td>
                   <td className="right num">
-                    {t.monthlyBudgetUsdMicros === 0 ? "unlimited" : usd(t.monthlyBudgetUsdMicros)}
+                    {/* A 0 here predates the positive-budget rule and rejects
+                        every request, so it is flagged rather than dressed up. */}
+                    {t.monthlyBudgetUsdMicros === 0 ? (
+                      <span style={{ color: "var(--fault)" }}>0 — blocks all requests</span>
+                    ) : (
+                      usd(t.monthlyBudgetUsdMicros)
+                    )}
                   </td>
                   <td style={{ color: "var(--text-dim)" }}>
                     {t.failMode === "fail_closed" ? "Reject" : "Keep serving"}

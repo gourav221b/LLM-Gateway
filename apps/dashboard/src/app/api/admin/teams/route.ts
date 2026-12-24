@@ -20,7 +20,9 @@ const createTeamSchema = z.object({
     // to characters that can't break key parsing or hashtag-based slotting.
     .regex(/^[a-z0-9][a-z0-9-]*$/, "lowercase letters, digits and hyphens only"),
   name: z.string().min(1).max(200),
-  monthlyBudgetUsd: z.number().nonnegative(),
+  // Must be > 0: reserve.lua compares cost against this unconditionally, so a
+  // budget of 0 rejects every request rather than meaning "unlimited".
+  monthlyBudgetUsd: z.number().positive(),
   failMode: z.enum(["fail_open", "fail_closed"]),
 });
 
@@ -48,8 +50,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       id: parsed.data.id,
       name: parsed.data.name,
       // Dollars in, micros stored: the gateway does all budget arithmetic in
-      // integer micros, never floats.
-      monthlyBudgetUsdMicros: Math.round(parsed.data.monthlyBudgetUsd * 1_000_000),
+      // integer micros, never floats. Rounded up so a sub-micro budget can
+      // never land on 0, which reserve.lua would read as "reject everything".
+      monthlyBudgetUsdMicros: Math.max(1, Math.round(parsed.data.monthlyBudgetUsd * 1_000_000)),
       failMode: parsed.data.failMode,
     });
   } catch (err) {
