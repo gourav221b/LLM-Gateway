@@ -11,7 +11,7 @@ import type { FastifyReply } from "fastify";
 // cannot read a response header that isn't named here.
 const EXPOSE = {
   "Access-Control-Expose-Headers":
-    "x-gateway-cache, x-gateway-cache-similarity, x-gateway-tier, x-gateway-budget-remaining, retry-after",
+    "x-gateway-cache, x-gateway-cache-similarity, x-gateway-tier, x-gateway-budget-remaining, x-gateway-chaos, retry-after",
 };
 
 function corsHeaders(reply: FastifyReply): Record<string, string> {

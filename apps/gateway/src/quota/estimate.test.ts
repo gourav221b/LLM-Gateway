@@ -1,7 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import type { ChatCompletionRequest } from "@llm-gateway/contracts";
-import { actualCostMicros, estimateCostMicros, estimateInputTokens, rateFor } from "./estimate.js";
+import {
+  actualCostMicros,
+  configureRates,
+  estimateCostMicros,
+  estimateInputTokens,
+  parseModelPricing,
+  rateFor,
+} from "./estimate.js";
 
 test("estimateInputTokens scales with total message character count", () => {
   const short: ChatCompletionRequest = {
@@ -94,5 +101,56 @@ test("an entirely unknown provider is priced at or above every known rate", () =
   for (const provider of ["groq", "gemini", "openrouter"]) {
     assert.ok(unknown.output >= rateFor(provider).output);
     assert.ok(unknown.input >= rateFor(provider).input);
+  }
+});
+
+test("estimateInputTokens counts tool definitions and tool-call arguments", () => {
+  const plain: ChatCompletionRequest = {
+    model: "chat-fast",
+    messages: [{ role: "user", content: "weather?" }],
+  };
+  const withTools: ChatCompletionRequest = {
+    ...plain,
+    messages: [
+      { role: "user", content: "weather?" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Kolkata"}' } }],
+      },
+    ],
+    tools: [{ type: "function", function: { name: "get_weather", parameters: { type: "object" } } }],
+  };
+  assert.ok(estimateInputTokens(withTools) > estimateInputTokens(plain));
+});
+
+test("OpenRouter :free models cost nothing, paid OpenRouter models still do", () => {
+  assert.equal(actualCostMicros("openrouter", { promptTokens: 10_000, completionTokens: 10_000 }, "meta-llama/llama-3.3-70b-instruct:free"), 0);
+  assert.ok(actualCostMicros("openrouter", { promptTokens: 10_000, completionTokens: 10_000 }, "meta-llama/llama-3.3-70b-instruct") > 0);
+});
+
+test("current Gemini models are priced at their own rate and the Gemini fallback covers them", () => {
+  const pro = rateFor("gemini", "gemini-3.1-pro-preview");
+  assert.deepEqual(pro, { input: 2_000_000, output: 12_000_000 });
+  assert.ok(rateFor("gemini", "gemini-unlisted").output >= pro.output);
+});
+
+test("parseModelPricing accepts provider and provider/model keys and rejects bad input", () => {
+  assert.deepEqual(parseModelPricing(undefined), {});
+  assert.deepEqual(parseModelPricing('{"openrouter/vendor/model":{"input":1,"output":2}}'), {
+    "openrouter/vendor/model": { input: 1, output: 2 },
+  });
+  assert.throws(() => parseModelPricing("{nope"), /not valid JSON/);
+  assert.throws(() => parseModelPricing('{"acme/model":{"input":1,"output":1}}'), /invalid/);
+  assert.throws(() => parseModelPricing('{"groq/m":{"input":-1,"output":1}}'), /invalid/);
+});
+
+test("configureRates applies overrides and refuses one that breaks the ceiling invariant", () => {
+  try {
+    configureRates({ "openrouter/vendor/cheap": { input: 10, output: 20 } });
+    assert.deepEqual(rateFor("openrouter", "vendor/cheap"), { input: 10, output: 20 });
+    assert.throws(() => configureRates({ "groq/premium": { input: 9_000_000, output: 9_000_000 } }), /underprices/);
+  } finally {
+    configureRates({});
   }
 });

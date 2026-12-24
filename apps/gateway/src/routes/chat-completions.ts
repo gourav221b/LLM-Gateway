@@ -12,7 +12,8 @@ import { retryDelayMs, sleep } from "../resilience/retry.js";
 import { actualCostMicros, estimateCostMicros, estimateInputTokens } from "../quota/estimate.js";
 import { budgetSignal, formatFraction } from "../quota/budget.js";
 import { adapterRegistry } from "../adapters/registry.js";
-import type { DispatchContext, DispatchError } from "../adapters/types.js";
+import type { DispatchContext, DispatchError, DispatchJsonResult } from "../adapters/types.js";
+import { CHAOS_HEADER, chaosEnabledFromEnv, wantsForcedFailure } from "../resilience/chaos.js";
 import { startSse, writeSseChunk, endSse } from "../streaming/sse.js";
 import { getTracer } from "../telemetry/otel.js";
 import type { Metrics } from "../telemetry/metrics.js";
@@ -30,12 +31,45 @@ function isDispatchError(err: unknown): err is DispatchError {
   return typeof err === "object" && err !== null && "kind" in err;
 }
 
+/** A failure injected through the chaos header, not a real provider error. */
+function isChaosError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && "chaos" in err;
+}
+
+/** Builds the OpenAI-shaped reply, keeping any tool calls the model made. */
+function toChatCompletion(model: string, result: DispatchJsonResult): ChatCompletionResponse {
+  return {
+    id: `chatcmpl-${Date.now()}`,
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [
+      {
+        index: 0,
+        message: {
+          role: "assistant",
+          content: result.content,
+          ...(result.toolCalls ? { tool_calls: result.toolCalls } : {}),
+        },
+        finish_reason: result.finishReason as "stop" | "length" | "tool_calls" | "content_filter",
+      },
+    ],
+    usage: {
+      prompt_tokens: result.usage.promptTokens,
+      completion_tokens: result.usage.completionTokens,
+      total_tokens: result.usage.totalTokens,
+    },
+  };
+}
+
 export interface ChatRouteDeps {
   redis: Redis;
   snapshotStore: SnapshotStore;
   metrics: Metrics;
   usage?: UsageRecorder;
   semanticCache?: SemanticCache;
+  /** Honor the x-gateway-chaos test header. Off unless GATEWAY_ENABLE_CHAOS=true. */
+  chaosEnabled?: boolean;
 }
 
 export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRouteDeps): void {
@@ -44,6 +78,7 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
   const cache = createExactMatchCache(deps.redis);
   const tracer = getTracer();
   const { metrics } = deps;
+  const chaosEnabled = deps.chaosEnabled ?? chaosEnabledFromEnv();
   // Collapses identical concurrent cache-miss requests into a single
   // upstream call. Keyed by the exact-match cache key, which already
   // includes the team id, so no cross-tenant sharing is possible.
@@ -154,7 +189,18 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
         let firstByteFlushed = false;
         let failovers = 0;
 
-        for (const target of eligibleTargets) {
+        // Test-only failure injection: makes the first eligible target fail
+        // as if the provider had returned 503 before any byte, so failover
+        // can be exercised on demand from the playground. Ignored unless
+        // GATEWAY_ENABLE_CHAOS is set, so it can never be triggered against
+        // a production gateway.
+        const forceFirstTargetFailure = chaosEnabled && wantsForcedFailure(request.headers[CHAOS_HEADER]);
+        if (forceFirstTargetFailure) {
+          reply.header(CHAOS_HEADER, "forced-failure-applied");
+          sseHeaders[CHAOS_HEADER] = "forced-failure-applied";
+        }
+
+        for (const [attemptIndex, target] of eligibleTargets.entries()) {
           const estimatedTotalTokens = estimatedInputTokens + Math.min(chatRequest.max_tokens ?? target.maxTokensCap, target.maxTokensCap);
           const estimatedCost = estimateCostMicros(target.provider, estimatedTotalTokens, target.model);
 
@@ -279,6 +325,10 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
           };
 
           try {
+            if (forceFirstTargetFailure && attemptIndex === 0) {
+              throw { kind: "pre_byte_error", status: 503, chaos: true } satisfies DispatchError & { chaos: true };
+            }
+
             const adapter = adapterRegistry[target.provider];
 
             if (chatRequest.stream) {
@@ -318,24 +368,7 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
               // signal -- which aborts only once every waiter has gone, not
               // when the leader alone disconnects.
               const result = await adapter.dispatchJson({ ...dispatchCtx, signal });
-              return {
-                id: `chatcmpl-${Date.now()}`,
-                object: "chat.completion" as const,
-                created: Math.floor(Date.now() / 1000),
-                model: target.model,
-                choices: [
-                  {
-                    index: 0,
-                    message: { role: "assistant" as const, content: result.content },
-                    finish_reason: result.finishReason as "stop" | "length" | "tool_calls" | "content_filter",
-                  },
-                ],
-                usage: {
-                  prompt_tokens: result.usage.promptTokens,
-                  completion_tokens: result.usage.completionTokens,
-                  total_tokens: result.usage.totalTokens,
-                },
-              } satisfies ChatCompletionResponse;
+              return toChatCompletion(target.model, result);
             };
 
             const { value: responseBody, joined } = cacheable
@@ -420,7 +453,9 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
             // a different model would not. Streams are never retried --
             // dispatchStream may have thrown after partial provider work,
             // and there is no safe way to restart it.
-            const retryDelay = chatRequest.stream ? undefined : retryDelayMs(err, 0);
+            // An injected chaos failure is never retried: retrying would call
+            // the same target again and skip the failover it exists to test.
+            const retryDelay = chatRequest.stream || isChaosError(err) ? undefined : retryDelayMs(err, 0);
             if (retryDelay !== undefined) {
               // Reuses this attempt's existing reservation and window
               // bucket rather than taking a second hold.
@@ -441,24 +476,7 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
                   };
                   await settle(result.usage.totalTokens, retryUsage);
                   recordUsage(retryUsage);
-                  const body: ChatCompletionResponse = {
-                    id: `chatcmpl-${Date.now()}`,
-                    object: "chat.completion",
-                    created: Math.floor(Date.now() / 1000),
-                    model: target.model,
-                    choices: [
-                      {
-                        index: 0,
-                        message: { role: "assistant", content: result.content },
-                        finish_reason: result.finishReason as "stop" | "length" | "tool_calls" | "content_filter",
-                      },
-                    ],
-                    usage: {
-                      prompt_tokens: result.usage.promptTokens,
-                      completion_tokens: result.usage.completionTokens,
-                      total_tokens: result.usage.totalTokens,
-                    },
-                  };
+                  const body = toChatCompletion(target.model, result);
                   if (!bypassCache) await cache.set(cacheKey, body);
                   reply.header("x-gateway-cache", "MISS");
                   responseFinished = true;
@@ -507,7 +525,11 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
 
             if (isDispatchError(err) && err.kind === "pre_byte_error") {
               lastDispatchError = err;
-              await circuitBreaker.recordFailure(target.provider, target.model, err.retryAfterSeconds);
+              // An injected chaos failure says nothing about the provider's
+              // health, so it must not open a real circuit breaker.
+              if (!isChaosError(err)) {
+                await circuitBreaker.recordFailure(target.provider, target.model, err.retryAfterSeconds);
+              }
               failovers += 1;
               metrics.incr("gateway_failovers_total", { provider: target.provider });
               continue;

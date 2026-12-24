@@ -397,3 +397,82 @@ test("the gateway's own headers are readable by a cross-origin browser client", 
   });
   await app.close();
 });
+
+const twoTargetAlias: ModelAlias = {
+  alias: "smart",
+  version: 1,
+  strategy: "priority",
+  targets: [
+    { provider: "groq", model: "primary-model", priority: 0, timeoutMs: 5000, maxTokensCap: 4096 },
+    { provider: "groq", model: "backup-model", priority: 1, timeoutMs: 5000, maxTokensCap: 4096 },
+  ],
+};
+
+test("a non-streaming reply keeps the model's tool calls", async () => {
+  const { app } = await harness(twoTargetAlias, ["smart"]);
+  const original = adapterRegistry.groq;
+  const toolCalls = [{ id: "call_1", type: "function" as const, function: { name: "get_weather", arguments: '{"city":"Kolkata"}' } }];
+  (adapterRegistry as Record<string, unknown>).groq = {
+    provider: "groq",
+    async *dispatchStream() {},
+    async dispatchJson() {
+      return { content: null, toolCalls, finishReason: "tool_calls", usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 } };
+    },
+  };
+  try {
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: body("weather?", { tools: [{ type: "function", function: { name: "get_weather", parameters: { type: "object" } } }] }),
+    });
+    assert.equal(res.statusCode, 200);
+    const choice = res.json().choices[0];
+    assert.equal(choice.finish_reason, "tool_calls");
+    assert.equal(choice.message.content, null);
+    assert.deepEqual(choice.message.tool_calls, toolCalls);
+  } finally {
+    (adapterRegistry as Record<string, unknown>).groq = original;
+    await app.close();
+  }
+});
+
+test("the chaos header fails the first target over to the next without tripping its breaker", async () => {
+  process.env.GATEWAY_ENABLE_CHAOS = "true";
+  const { app, redis } = await harness(twoTargetAlias, ["smart"]);
+  delete process.env.GATEWAY_ENABLE_CHAOS;
+  let breakerWrites = 0;
+  redis.incr = async () => {
+    breakerWrites += 1;
+    return 1;
+  };
+  await withFakeGroq({}, async (dispatched) => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { ...auth, "x-gateway-chaos": "fail-first-target", "x-gateway-cache": "bypass" },
+      payload: body("chaos"),
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers["x-gateway-chaos"], "forced-failure-applied");
+    assert.deepEqual(dispatched.models, ["backup-model"], "the first target is never called, and not retried");
+    assert.equal(breakerWrites, 0, "an injected failure must not count against the provider");
+  });
+  await app.close();
+});
+
+test("the chaos header is ignored unless chaos is enabled", async () => {
+  const { app } = await harness(twoTargetAlias, ["smart"]);
+  await withFakeGroq({}, async (dispatched) => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { ...auth, "x-gateway-chaos": "fail-first-target", "x-gateway-cache": "bypass" },
+      payload: body("no chaos"),
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers["x-gateway-chaos"], undefined);
+    assert.deepEqual(dispatched.models, ["primary-model"]);
+  });
+  await app.close();
+});

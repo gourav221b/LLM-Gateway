@@ -40,11 +40,13 @@ POST /v1/chat/completions
 
 **Data plane** (`apps/gateway`) — an OpenAI-compatible `/v1/chat/completions` endpoint. Handles auth, routing, caching, rate limiting, failover, and streaming. Nothing in this request path touches Postgres.
 
-**Control plane** (`apps/dashboard`) — a Next.js admin console. Create and revoke virtual keys (the raw secret is shown exactly once), define model aliases with ordered provider fallback chains, inspect and force-reset circuit breakers. A playground page streams prompts directly against the gateway from the browser — never proxied through the dashboard server.
+**Control plane** (`apps/dashboard`) — a Next.js admin console. Create and revoke virtual keys (the raw secret is shown exactly once), create and edit model aliases with ordered provider fallback chains, inspect and force-reset circuit breakers. A playground page streams prompts directly against the gateway from the browser — never proxied through the dashboard server.
 
 **Shared packages** — Zod schemas (`packages/contracts`), the atomic rate-limiting Lua scripts and their TypeScript loader (`packages/redis-lua`), and the Postgres schema plus migration runner (`packages/db`).
 
 **Provider adapters** — Groq and OpenRouter speak OpenAI's wire format natively; Gemini gets a real translation layer (`contents`/`parts` request shape, candidate-based streaming response, its own usage-metadata field). All three normalize to the same internal interface so the rest of the gateway never needs to know which provider it's talking to.
+
+**Tool calling** works through all three providers. `tools` and `tool_choice` are passed to Groq and OpenRouter as-is and translated for Gemini (`functionDeclarations`, `toolConfig`, and `functionCall`/`functionResponse` parts for the back-and-forth). Replies come back in OpenAI's shape either way: `message.tool_calls` with `finish_reason: "tool_calls"` for non-streaming requests, and `delta.tool_calls` chunks when streaming.
 
 ## Architecture
 
@@ -121,6 +123,9 @@ cp .env.example .env
 | `DATABASE_URL`, `REDIS_URL` | Used when running `apps/gateway` or `packages/db` directly, outside Compose. |
 | `SESSION_SECRET` | Signs the dashboard's session JWT. At least 32 characters. |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` | The one admin credential this build supports (no multi-user SSO in v1). Generate the hash: `node -e "const{randomBytes,scryptSync}=require('crypto');const s=randomBytes(16);console.log(s.toString('hex')+':'+scryptSync(process.argv[1],s,64).toString('hex'))" "your-password"` |
+| `MODEL_PRICING` | Optional rate overrides merged over the built-in table: JSON keyed by `provider` or `provider/model` prefix, in USD micros per million tokens, e.g. `{"openrouter/meta-llama/llama-3.3-70b-instruct":{"input":120000,"output":300000}}`. The gateway refuses to start if it's malformed or breaks the fail-closed pricing check. |
+| `CORS_ALLOWED_ORIGINS` | Browser origins allowed to call the gateway, comma separated. Set it to the dashboard's URL so the playground can reach the gateway. Unset allows any origin. |
+| `GATEWAY_ENABLE_CHAOS` | `true` enables the playground's forced-failure preset (the `x-gateway-chaos` header). Docker Compose turns it on; leave it off in production. |
 
 Every variable the code actually reads is listed, with generation commands, in [`.env.example`](.env.example).
 
@@ -269,16 +274,21 @@ Without this, the only record of what a team spent lived in a Redis key that exp
 
 **Budget headroom.** `reserve.lua` already returns remaining budget, so every response carries `x-gateway-budget-remaining` at no extra cost — no second Redis call, no new key. Crossing 20% remaining logs a warning. Previously a team's first signal that it was out of money was a hard `429` mid-workload.
 
-**Cost model.** Pricing is per-model with split input/output rates (output is 2–5× input on every provider), matched longest-prefix-first against `provider/model`. The previous model was one flat blended rate per provider — with OpenRouter at `$0`, which let a team spend without ever touching its budget.
+**Cost model.** Pricing is per-model with split input/output rates (output is 2–5× input on every provider), matched longest-prefix-first against `provider/model`. The previous model was one flat blended rate per provider — with OpenRouter at `$0`, which let a team spend without ever touching its budget. OpenRouter's `:free` model variants are the one exception priced at zero, since calling them really costs nothing. Rates can be overridden or added per deployment with `MODEL_PRICING`; the fail-closed check runs again on the merged table, so an override priced above its provider's fallback stops the gateway at startup until the fallback is raised too.
 
 ## The admin console
 
 Sign in at `/login` with the `ADMIN_USERNAME`/password you configured. From `/admin`:
 
 - **Virtual Keys** — create a key for a team, scoped to specific aliases, with RPM/TPM limits. The raw secret (`sk-gw-...`) is shown exactly once, at creation — the database only ever stores its hash. Revoke a key and it stops working on the very next request, no gateway restart needed.
+- **Model Aliases** — create an alias and its fallback chain: provider, model and optional tier for each target, in the order they're tried. **Edit** loads an alias's current chain so you can change, reorder or remove targets. Saving writes a new version of the alias rather than changing the old one, and the gateway switches to it immediately.
 - **Circuit Breakers** — see which provider/model targets are currently in cooldown and force-reset one if you know it's recovered.
 
-The **Playground** (`/playground`) streams prompts directly against the gateway from your browser, with toggles for cache bypass and a few chaos presets (burst load, oversized prompt, forced failure) for manually exercising the resilience paths.
+The **Playground** (`/playground`) streams prompts directly against the gateway from your browser and shows what the gateway did with each request (tier, cache result, budget left). Its resilience tests exercise the failure paths by hand:
+
+- **Burst load** sends 20 requests at once and shows how many came back `200` and how many `429`, so you can watch the key's RPM limit work.
+- **Oversized request** asks for 999,999 output tokens; the gateway caps it at the target's limit and reserves TPM for the worst case.
+- **Forced upstream failure** makes the gateway fail the alias's first target as if the provider returned `503` before any byte, so the reply has to come from the next target. This needs `GATEWAY_ENABLE_CHAOS=true` on the gateway, and it doesn't trip that target's circuit breaker.
 
 Every admin action — key creation, revocation, alias edits, login attempts — is written to an audit log table in Postgres.
 
@@ -302,14 +312,14 @@ Every admin action — key creation, revocation, alias edits, login attempts —
 pnpm test
 ```
 
-194 automated tests across all four packages, orchestrated by Turborepo, typically finishing in well under a second:
+230 automated tests across four packages, orchestrated by Turborepo, typically finishing in a few seconds:
 
 | Package | Tests | Covers |
 |---|---|---|
 | `packages/contracts` | 18 | Zod schema acceptance/rejection for requests, responses, keys, aliases |
 | `packages/redis-lua` | 11 | Atomic reserve/reconcile/refund against a live Redis, a 50-concurrent-request race test, fail-open usage recording, and cross-window-bucket isolation |
-| `apps/gateway` | 149 | Auth, alias routing, intent classification and tier ordering, cache-key tenant isolation, single-flight coalescing, semantic-cache tenant isolation, retry/backoff, budget signalling, usage rollups, metrics exposition, and end-to-end route behaviour over a real Fastify instance |
-| `apps/dashboard` | 16 | Password hashing, CSRF token generation/comparison, session JWT signing/verification |
+| `apps/gateway` | 176 | Auth, alias routing, intent classification and tier ordering, cache-key tenant isolation, single-flight coalescing, semantic-cache tenant isolation, retry/backoff, per-model pricing and overrides, budget signalling, usage rollups, metrics exposition, tool-call translation for every adapter, the chaos switch, and end-to-end route behaviour over a real Fastify instance |
+| `apps/dashboard` | 25 | Password hashing, CSRF token generation/comparison, session JWT signing/verification, budget display, alias validation and version selection |
 
 Some tests need a running Redis — point `TEST_REDIS_URL` at one (the Compose stack's Redis works, with its password):
 

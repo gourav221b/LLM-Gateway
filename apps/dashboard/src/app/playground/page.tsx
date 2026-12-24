@@ -13,6 +13,10 @@ import Link from "next/link";
 interface Verdict {
   status: number;
   ms: number;
+  /** Set for a burst: how many responses came back with each status. */
+  burst?: string;
+  /** Set when the forced-failure preset was sent: whether the gateway applied it. */
+  chaos?: "applied" | "ignored";
   cache?: string;
   similarity?: string;
   tier?: string;
@@ -27,6 +31,36 @@ const CACHE_MEANING: Record<string, string> = {
   COALESCED: "An identical request was already in flight; this one shared its result.",
 };
 
+const BURST_SIZE = 20;
+const OVERSIZED_MAX_TOKENS = 999_999;
+
+const PRESETS = {
+  none: { label: "None", hint: "" },
+  burst: {
+    label: "Burst load",
+    hint: `Sends ${BURST_SIZE} requests at once with the cache bypassed and counts the responses, so you can watch the key's per-minute limit turn the extras into 429s.`,
+  },
+  oversized: {
+    label: "Oversized request",
+    hint: `Asks for ${OVERSIZED_MAX_TOKENS.toLocaleString("en-US")} output tokens. The gateway caps it at the target's limit and reserves TPM for the worst case.`,
+  },
+  forcedFailure: {
+    label: "Forced upstream failure",
+    hint: "The gateway fails the alias's first target as if the provider returned 503, so the answer has to come from the next target. Needs GATEWAY_ENABLE_CHAOS=true on the gateway, and only does anything for an alias with a fallback.",
+  },
+} as const;
+
+type Preset = keyof typeof PRESETS;
+
+function summarizeStatuses(statuses: (number | "network error")[]): string {
+  const counts = new Map<string, number>();
+  for (const s of statuses) counts.set(String(s), (counts.get(String(s)) ?? 0) + 1);
+  return [...counts.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([status, n]) => `${n} × ${status}`)
+    .join(", ");
+}
+
 export default function PlaygroundPage() {
   const [gatewayUrl, setGatewayUrl] = useState("http://localhost:8080");
   const [apiKey, setApiKey] = useState("");
@@ -34,6 +68,7 @@ export default function PlaygroundPage() {
   const [prompt, setPrompt] = useState("");
   const [bypassCache, setBypassCache] = useState(false);
   const [stream, setStream] = useState(true);
+  const [preset, setPreset] = useState<Preset>("none");
   const [output, setOutput] = useState("");
   const [verdict, setVerdict] = useState<Verdict | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -50,14 +85,62 @@ export default function PlaygroundPage() {
     const startedAt = performance.now();
 
     try {
+      if (preset === "burst") {
+        const statuses = await Promise.all(
+          Array.from({ length: BURST_SIZE }, async (_, i) => {
+            try {
+              const res = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${apiKey}`,
+                  "x-gateway-cache": "bypass",
+                },
+                // A unique suffix keeps every request distinct, so none is
+                // coalesced or served from cache.
+                body: JSON.stringify({
+                  model,
+                  messages: [{ role: "user", content: `${prompt} (burst ${i + 1})` }],
+                  stream: false,
+                  max_tokens: 16,
+                }),
+                signal: controller.signal,
+              });
+              return res.status;
+            } catch {
+              return "network error" as const;
+            }
+          }),
+        );
+        const allOk = statuses.every((s) => s === 200);
+        setVerdict({
+          // The headline status: 429 if the limit kicked in, else the first non-200.
+          status: allOk
+            ? 200
+            : statuses.includes(429)
+              ? 429
+              : (statuses.find((s): s is number => typeof s === "number" && s !== 200) ?? 0),
+          ms: Math.round(performance.now() - startedAt),
+          burst: summarizeStatuses(statuses),
+        });
+        setOutput(`Sent ${BURST_SIZE} requests at once.`);
+        return;
+      }
+
       const response = await fetch(`${gatewayUrl}/v1/chat/completions`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${apiKey}`,
           ...(bypassCache ? { "x-gateway-cache": "bypass" } : {}),
+          ...(preset === "forcedFailure" ? { "x-gateway-chaos": "fail-first-target" } : {}),
         },
-        body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], stream }),
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: prompt }],
+          stream,
+          ...(preset === "oversized" ? { max_tokens: OVERSIZED_MAX_TOKENS } : {}),
+        }),
         signal: controller.signal,
       });
 
@@ -65,6 +148,9 @@ export default function PlaygroundPage() {
       setVerdict({
         status: response.status,
         ms: Math.round(performance.now() - startedAt),
+        ...(preset === "forcedFailure"
+          ? { chaos: h.get("x-gateway-chaos") === "forced-failure-applied" ? ("applied" as const) : ("ignored" as const) }
+          : {}),
         ...(h.get("x-gateway-cache") ? { cache: h.get("x-gateway-cache")! } : {}),
         ...(h.get("x-gateway-cache-similarity") ? { similarity: h.get("x-gateway-cache-similarity")! } : {}),
         ...(h.get("x-gateway-tier") ? { tier: h.get("x-gateway-tier")! } : {}),
@@ -83,8 +169,15 @@ export default function PlaygroundPage() {
       }
 
       if (!stream) {
-        const body = (await response.json()) as { choices: { message: { content: string } }[] };
-        setOutput(body.choices[0]?.message.content ?? "");
+        const body = (await response.json()) as {
+          choices: { message: { content: string | null; tool_calls?: unknown[] } }[];
+        };
+        const message = body.choices[0]?.message;
+        setOutput(
+          message?.tool_calls?.length
+            ? `${message.content ?? ""}\n[tool calls]\n${JSON.stringify(message.tool_calls, null, 2)}`.trim()
+            : (message?.content ?? ""),
+        );
         return;
       }
 
@@ -229,12 +322,31 @@ export default function PlaygroundPage() {
               {/* Streaming responses are never cached -- a live stream can't be
                   replayed -- so say so instead of letting the cache row look broken. */}
               <p className="hint">
-                {bypassCache
+                {preset === "burst"
+                  ? "A burst always skips the cache and does not stream."
+                  : bypassCache
                   ? "Skipping the cache: this request will always reach a provider."
                   : stream
                     ? "Streaming responses are never cached. Turn off Stream to see cache and semantic-cache hits."
                     : "Send the same question twice to see a cache hit, or reword it to see a semantic hit."}
               </p>
+            </div>
+
+            <div>
+              <label className="label" htmlFor="pg-preset">Resilience test</label>
+              <select
+                id="pg-preset"
+                className="field"
+                value={preset}
+                onChange={(e) => setPreset(e.target.value as Preset)}
+              >
+                {(Object.keys(PRESETS) as Preset[]).map((key) => (
+                  <option key={key} value={key}>
+                    {PRESETS[key].label}
+                  </option>
+                ))}
+              </select>
+              {preset !== "none" && <p className="hint">{PRESETS[preset].hint}</p>}
             </div>
 
             <div style={{ display: "flex", gap: 8 }}>
@@ -243,7 +355,7 @@ export default function PlaygroundPage() {
                 onClick={() => void send()}
                 disabled={running || !apiKey || !prompt}
               >
-                {running ? "Sending…" : "Send request"}
+                {running ? "Sending…" : preset === "burst" ? `Send ${BURST_SIZE} requests` : "Send request"}
               </button>
               {running && (
                 <button
@@ -285,6 +397,28 @@ export default function PlaygroundPage() {
                       <span className="num">{verdict.status}</span>
                     </td>
                   </tr>
+                  {verdict.burst && (
+                    <tr>
+                      <td style={{ color: "var(--text-dim)" }}>Burst</td>
+                      <td>
+                        <span className="num">{verdict.burst}</span>
+                        <p className="hint">Responses by status. 429s mean the key's per-minute limit held.</p>
+                      </td>
+                    </tr>
+                  )}
+                  {verdict.chaos && (
+                    <tr>
+                      <td style={{ color: "var(--text-dim)" }}>Forced failure</td>
+                      <td>
+                        <span className="mono">{verdict.chaos}</span>
+                        <p className="hint">
+                          {verdict.chaos === "applied"
+                            ? "The first target failed on purpose; this answer came from the next one."
+                            : "The gateway ignored it. Set GATEWAY_ENABLE_CHAOS=true on the gateway to allow it."}
+                        </p>
+                      </td>
+                    </tr>
+                  )}
                   {verdict.tier && (
                     <tr>
                       <td style={{ color: "var(--text-dim)" }}>Tier chosen</td>

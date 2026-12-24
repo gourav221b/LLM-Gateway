@@ -9,8 +9,13 @@ import { createUsageRecorder } from "./usage/recorder.js";
 import { createSemanticCache, semanticConfigFromEnv } from "./cache/semantic.js";
 import { createEmbedder } from "./cache/embedder.js";
 import { createExactMatchCache } from "./cache/exact-match.js";
+import { configureRates, parseModelPricing } from "./quota/estimate.js";
 
 initTelemetry();
+
+// Fails fast on a malformed MODEL_PRICING, or one that breaks the
+// fail-closed pricing invariant, rather than mispricing traffic.
+configureRates(parseModelPricing(process.env.MODEL_PRICING));
 
 const redisUrl = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
 const databaseUrl = process.env.DATABASE_URL;

@@ -217,14 +217,43 @@ export function TeamsPanel({ teams, reload }: { teams: Team[]; reload: () => Pro
   );
 }
 
+interface DraftRow {
+  provider: string;
+  model: string;
+  tier: string;
+  /** Kept from the version being edited so saving doesn't reset them. */
+  timeoutMs: number;
+  maxTokensCap: number;
+}
+
+const emptyRow = (): DraftRow => ({ provider: "groq", model: "", tier: "", timeoutMs: 30_000, maxTokensCap: 4096 });
+const emptyRows = (): DraftRow[] => [emptyRow(), emptyRow()];
+
+/** Turns the API's validation issues into a sentence naming the field. */
+async function aliasErrorFrom(res: Response): Promise<string> {
+  const body = (await res.clone().json().catch(() => null)) as {
+    details?: { path?: (string | number)[]; message?: string }[];
+  } | null;
+  if (!Array.isArray(body?.details) || body.details.length === 0) return errorFrom(res);
+  return body.details
+    .map((d) => {
+      const path = d.path ?? [];
+      const where =
+        path[0] === "targets" && typeof path[1] === "number"
+          ? `Target ${path[1] + 1}${path[2] ? ` ${String(path[2])}` : ""}`
+          : path.join(".") || "Alias";
+      return `${where}: ${d.message ?? "invalid"}`;
+    })
+    .join(" · ");
+}
+
 export function AliasesPanel() {
   const [aliases, setAliases] = useState<AliasRow[]>([]);
   const [targets, setTargets] = useState<AliasTargetRow[]>([]);
   const [alias, setAlias] = useState("");
-  const [rows, setRows] = useState([
-    { provider: "groq", model: "", tier: "" },
-    { provider: "groq", model: "", tier: "" },
-  ]);
+  const [rows, setRows] = useState<DraftRow[]>(emptyRows);
+  /** Name of the alias being edited; null while creating a new one. */
+  const [editing, setEditing] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -254,23 +283,46 @@ export function AliasesPanel() {
           provider: r.provider,
           model: r.model.trim(),
           priority: i,
-          timeoutMs: 30_000,
-          maxTokensCap: 4096,
+          timeoutMs: r.timeoutMs,
+          maxTokensCap: r.maxTokensCap,
           ...(r.tier ? { tier: r.tier } : {}),
         })),
       }),
     });
     setSaving(false);
     if (!res.ok) {
-      setError(await errorFrom(res));
+      setError(await aliasErrorFrom(res));
       return;
     }
-    setAlias("");
-    setRows([
-      { provider: "groq", model: "", tier: "" },
-      { provider: "groq", model: "", tier: "" },
-    ]);
+    resetForm();
     await load();
+  }
+
+  function resetForm(): void {
+    setEditing(null);
+    setAlias("");
+    setRows(emptyRows());
+    setError(null);
+  }
+
+  /** Loads an alias's current chain into the form; saving writes a new version. */
+  function edit(name: string, version: number): void {
+    const chain = targets
+      .filter((t) => t.alias === name && t.aliasVersion === version)
+      .sort((a, b) => a.priority - b.priority)
+      .map((t) => ({ provider: t.provider, model: t.model, tier: t.tier ?? "", timeoutMs: t.timeoutMs, maxTokensCap: t.maxTokensCap }));
+    setEditing(name);
+    setAlias(name);
+    setRows(chain.length > 0 ? chain : emptyRows());
+    setError(null);
+  }
+
+  function moveRow(index: number, delta: -1 | 1): void {
+    const swapWith = index + delta;
+    if (swapWith < 0 || swapWith >= rows.length) return;
+    const next = [...rows];
+    [next[index], next[swapWith]] = [next[swapWith]!, next[index]!];
+    setRows(next);
   }
 
   // Only the newest version of each alias is what the gateway serves.
@@ -281,7 +333,7 @@ export function AliasesPanel() {
     <div style={{ display: "grid", gap: 16 }}>
       <section className="panel">
         <div className="panel-head">
-          <h2>New alias</h2>
+          <h2>{editing ? `Edit ${editing}` : "New alias"}</h2>
         </div>
         <div className="panel-body" style={{ display: "grid", gap: 14 }}>
           <div style={{ maxWidth: 320 }}>
@@ -290,6 +342,7 @@ export function AliasesPanel() {
               id="alias-name"
               className="field"
               value={alias}
+              disabled={editing !== null}
               onChange={(e) => setAlias(e.target.value)}
               placeholder="chat-fast"
             />
@@ -300,7 +353,7 @@ export function AliasesPanel() {
             <span className="label">Targets, tried in order</span>
             <div style={{ display: "grid", gap: 8 }}>
               {rows.map((row, i) => (
-                <div key={i} style={{ display: "grid", gridTemplateColumns: "26px 130px 1fr 150px", gap: 8, alignItems: "center" }}>
+                <div key={i} style={{ display: "grid", gridTemplateColumns: "26px 130px 1fr 150px auto", gap: 8, alignItems: "center" }}>
                   <span className="num" style={{ color: "var(--text-faint)", fontSize: 12 }}>
                     {i + 1}
                   </span>
@@ -334,6 +387,32 @@ export function AliasesPanel() {
                     <option value="standard">standard</option>
                     <option value="deep">deep</option>
                   </select>
+                  <div style={{ display: "flex", gap: 2 }}>
+                    <button
+                      className="btn btn-quiet"
+                      aria-label={`Move target ${i + 1} up`}
+                      disabled={i === 0}
+                      onClick={() => moveRow(i, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      className="btn btn-quiet"
+                      aria-label={`Move target ${i + 1} down`}
+                      disabled={i === rows.length - 1}
+                      onClick={() => moveRow(i, 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      className="btn btn-quiet"
+                      aria-label={`Remove target ${i + 1}`}
+                      disabled={rows.length === 1}
+                      onClick={() => setRows(rows.filter((_, j) => j !== i))}
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -345,7 +424,7 @@ export function AliasesPanel() {
             <button
               className="btn btn-quiet"
               style={{ marginTop: 6 }}
-              onClick={() => setRows([...rows, { provider: "groq", model: "", tier: "" }])}
+              onClick={() => setRows([...rows, emptyRow()])}
             >
               Add another target
             </button>
@@ -359,10 +438,15 @@ export function AliasesPanel() {
               onClick={() => void create()}
               disabled={saving || !alias || !rows.some((r) => r.model.trim())}
             >
-              {saving ? "Saving…" : "Create alias"}
+              {saving ? "Saving…" : editing ? "Save new version" : "Create alias"}
             </button>
+            {editing && (
+              <button className="btn btn-quiet" style={{ marginLeft: 8 }} onClick={resetForm}>
+                Cancel
+              </button>
+            )}
             <span className="hint" style={{ marginLeft: 12 }}>
-              Editing an alias writes a new version; the old one is never mutated.
+              Editing an alias writes a new version; the old one is never mutated, and the gateway switches to it right away.
             </span>
           </div>
         </div>
@@ -382,6 +466,7 @@ export function AliasesPanel() {
                 <th>Alias</th>
                 <th className="right">Version</th>
                 <th>Targets, in order</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
@@ -410,6 +495,11 @@ export function AliasesPanel() {
                           </div>
                         ))}
                     </div>
+                  </td>
+                  <td className="right">
+                    <button className="btn btn-quiet" onClick={() => edit(name, version)}>
+                      Edit
+                    </button>
                   </td>
                 </tr>
               ))}

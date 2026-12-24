@@ -53,7 +53,7 @@ export function buildServer(deps: BuildServerDeps): BuildServerResult {
   void app.register(cors, {
     origin: allowedOrigins,
     methods: ["GET", "POST"],
-    allowedHeaders: ["Content-Type", "Authorization", "x-gateway-cache"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-gateway-cache", "x-gateway-chaos"],
     // Without this, a cross-origin fetch() can read none of these -- the
     // browser hides every response header that isn't CORS-safelisted, even
     // though the server sent them. The playground reads all of them to show
@@ -63,6 +63,7 @@ export function buildServer(deps: BuildServerDeps): BuildServerResult {
       "x-gateway-cache-similarity",
       "x-gateway-tier",
       "x-gateway-budget-remaining",
+      "x-gateway-chaos",
       "retry-after",
     ],
   });

@@ -50,6 +50,18 @@ env:
   databaseUrl: ""
   redisUrl: ""
   otelExporterOtlpEndpoint: ""
+  # Browser origins allowed to call the gateway directly, comma separated.
+  # Set this to the dashboard's public URL so its playground can reach the
+  # gateway. Left empty, the gateway allows any origin.
+  corsAllowedOrigins: ""
+  # Rate overrides in USD micros per million tokens, keyed by provider or
+  # provider/model prefix (longest prefix wins), merged over the gateway's
+  # built-in price table. Example:
+  #   modelPricing:
+  #     openrouter/meta-llama/llama-3.3-70b-instruct:
+  #       input: 120000
+  #       output: 300000
+  modelPricing: {}
 
 # Secret containing provider API keys, SESSION_SECRET, ADMIN_USERNAME, and
 # ADMIN_PASSWORD_HASH (NFR-SEC-1: provider secrets never live in values.yaml
