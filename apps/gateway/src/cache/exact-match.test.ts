@@ -73,3 +73,43 @@ test("computeCacheKey differs when the alias differs", () => {
   const k2 = computeCacheKey("team-1", "chat-slow", req);
   assert.notEqual(k1, k2);
 });
+
+test("max_tokens is part of the cache key", () => {
+  // Regression: max_tokens was absent, so a 64-token request could be
+  // answered from a 4096-token one -- and with single-flight layered on top,
+  // the two would share a single live upstream response.
+  const base: ChatCompletionRequest = { model: "a", messages: [{ role: "user", content: "hi" }] };
+  const short = computeCacheKey("t", "a", { ...base, max_tokens: 64 });
+  const long = computeCacheKey("t", "a", { ...base, max_tokens: 4096 });
+  assert.notEqual(short, long);
+});
+
+test("top_p and stop are part of the cache key", () => {
+  const base: ChatCompletionRequest = { model: "a", messages: [{ role: "user", content: "hi" }] };
+  assert.notEqual(
+    computeCacheKey("t", "a", { ...base, top_p: 0.1 }),
+    computeCacheKey("t", "a", { ...base, top_p: 0.9 }),
+  );
+  assert.notEqual(
+    computeCacheKey("t", "a", { ...base, stop: ["END"] }),
+    computeCacheKey("t", "a", { ...base, stop: ["STOP"] }),
+  );
+});
+
+test("a set parameter never collides with an unset one", () => {
+  const base: ChatCompletionRequest = { model: "a", messages: [{ role: "user", content: "hi" }] };
+  assert.notEqual(
+    computeCacheKey("t", "a", { ...base, temperature: 1 }),
+    computeCacheKey("t", "a", { ...base, top_p: 1 }),
+  );
+});
+
+test("identical requests still produce identical keys", () => {
+  const req: ChatCompletionRequest = {
+    model: "a",
+    messages: [{ role: "user", content: "hi" }],
+    temperature: 0.1,
+    max_tokens: 100,
+  };
+  assert.equal(computeCacheKey("t", "a", req), computeCacheKey("t", "a", { ...req }));
+});

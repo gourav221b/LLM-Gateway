@@ -50,6 +50,13 @@ export function semanticConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Sem
 
 export type Embedder = (text: string) => Promise<number[]>;
 
+/**
+ * Must match the embedder's own cap. Oversized prompts skip the cache
+ * entirely rather than being truncated into a shared prefix that would embed
+ * identically to a different prompt.
+ */
+const MAX_EMBED_CHARS = 8_000;
+
 /** Cosine similarity. Returns 0 for a zero vector rather than NaN. */
 export function cosineSimilarity(a: number[], b: number[]): number {
   if (a.length !== b.length || a.length === 0) return 0;
@@ -84,12 +91,30 @@ interface Candidate {
 }
 
 /**
- * Namespaced by team AND alias. Team keeps tenants apart; alias keeps a
- * cheap model's answer from being served for a request routed to an
- * expensive one.
+ * Namespaced by team, alias, AND the output-affecting parameters.
+ *
+ * Team keeps tenants apart; alias keeps a cheap model's answer from being
+ * served for a request routed to an expensive one. The parameters matter for
+ * the same reason they are in the exact-match key: a 64-token request must
+ * not be answered from a 512-token one. Similarity only tells us the
+ * QUESTION matches -- it says nothing about whether the cached answer was
+ * generated under the same constraints.
  */
-function indexKey(teamId: string, alias: string): string {
-  const h = createHash("sha256").update(teamId).update("\0").update(alias).digest("hex");
+function indexKey(teamId: string, alias: string, request: ChatCompletionRequest): string {
+  const h = createHash("sha256")
+    .update(teamId)
+    .update("\0")
+    .update(alias)
+    .update("\0")
+    .update(
+      JSON.stringify({
+        temperature: request.temperature ?? null,
+        top_p: request.top_p ?? null,
+        max_tokens: request.max_tokens ?? null,
+        stop: request.stop ?? null,
+      }),
+    )
+    .digest("hex");
   return `cache:semantic:{${h}}`;
 }
 
@@ -138,9 +163,9 @@ export function createSemanticCache(deps: SemanticCacheDeps): SemanticCache {
     async lookup(teamId, alias, request) {
       try {
         const text = embeddingText(request);
-        if (!text) return null;
+        if (!text || text.length > MAX_EMBED_CHARS) return null;
 
-        const key = indexKey(teamId, alias);
+        const key = indexKey(teamId, alias, request);
         const candidates = await readCandidates(key);
         if (candidates.length === 0) return null;
 
@@ -175,9 +200,9 @@ export function createSemanticCache(deps: SemanticCacheDeps): SemanticCache {
     async index(teamId, alias, request, cacheKey) {
       try {
         const text = embeddingText(request);
-        if (!text) return;
+        if (!text || text.length > MAX_EMBED_CHARS) return;
         const embedding = await embed(text);
-        const key = indexKey(teamId, alias);
+        const key = indexKey(teamId, alias, request);
         await redis
           .multi()
           .lpush(key, JSON.stringify({ embedding, cacheKey } satisfies Candidate))

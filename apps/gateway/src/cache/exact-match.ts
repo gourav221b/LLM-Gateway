@@ -22,12 +22,31 @@ function normalizeMessages(request: ChatCompletionRequest): string {
   );
 }
 
+/**
+ * Every parameter that changes the response the provider produces must be in
+ * the key. Omitting one means two materially different requests share an
+ * entry: with only the exact-match cache that serves a stale-but-plausible
+ * answer, and with single-flight layered on top it makes them share a single
+ * LIVE response. max_tokens in particular changes where a response gets
+ * truncated, so a 64-token request must never be answered from a 4096-token
+ * one (or vice versa).
+ */
 export function computeCacheKey(teamId: string, alias: string, request: ChatCompletionRequest): string {
   const hash = createHash("sha256");
   hash.update(teamId);
+  hash.update("\0");
   hash.update(alias);
+  hash.update("\0");
   hash.update(normalizeMessages(request));
-  hash.update(String(request.temperature ?? 0));
+  hash.update("\0");
+  // Null-separated and explicitly typed so (temperature 1, top_p undefined)
+  // can't collide with (temperature undefined, top_p 1).
+  hash.update(JSON.stringify({
+    temperature: request.temperature ?? null,
+    top_p: request.top_p ?? null,
+    max_tokens: request.max_tokens ?? null,
+    stop: request.stop ?? null,
+  }));
   return `cache:exact:{${hash.digest("hex")}}`;
 }
 

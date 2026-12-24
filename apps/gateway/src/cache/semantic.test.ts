@@ -269,3 +269,54 @@ test("the safe threshold band is narrow enough to require recalibration", () => 
     `separation ${separation.toFixed(4)} -- if this grew, the docs claiming a narrow band need updating`,
   );
 });
+
+test("an oversized prompt skips the cache rather than being truncated", async () => {
+  // Truncating to a fixed prefix would make two different long prompts embed
+  // identically -- a guaranteed false hit. Skipping costs only a miss.
+  const redis = fakeRedis();
+  let embedCalls = 0;
+  const cache = createSemanticCache({
+    redis: redis as never,
+    config: enabled,
+    embed: async () => { embedCalls += 1; return [1, 0]; },
+    getResponse: async () => response,
+  });
+  const huge = req("x".repeat(9_000));
+  await cache.index("t", "a", huge, "ck");
+  assert.equal(await cache.lookup("t", "a", huge), null);
+  assert.equal(embedCalls, 0, "an oversized prompt must not be embedded at all");
+  assert.equal(redis.lists.size, 0, "and must not be indexed");
+});
+
+test("a different max_tokens does not share a semantic index", async () => {
+  // Regression found live: the exact-match key split on max_tokens but the
+  // semantic index did not, so a 512-token request was served a semantic hit
+  // from a 64-token answer. Similarity matches the QUESTION; it says nothing
+  // about the constraints the cached answer was generated under.
+  const redis = fakeRedis();
+  const cache = createSemanticCache({
+    redis: redis as never,
+    config: enabled,
+    embed: async () => [1, 0],
+    getResponse: async () => response,
+  });
+  const short: ChatCompletionRequest = { model: "m", messages: [{ role: "user", content: "q" }], max_tokens: 64 };
+  const long: ChatCompletionRequest = { model: "m", messages: [{ role: "user", content: "q" }], max_tokens: 512 };
+  await cache.index("t", "a", short, "ck-short");
+  assert.equal(await cache.lookup("t", "a", long), null);
+  assert.ok(await cache.lookup("t", "a", short), "the matching constraint should still hit");
+});
+
+test("a different temperature does not share a semantic index", async () => {
+  const redis = fakeRedis();
+  const cache = createSemanticCache({
+    redis: redis as never,
+    config: enabled,
+    embed: async () => [1, 0],
+    getResponse: async () => response,
+  });
+  const cold: ChatCompletionRequest = { model: "m", messages: [{ role: "user", content: "q" }], temperature: 0 };
+  const warm: ChatCompletionRequest = { model: "m", messages: [{ role: "user", content: "q" }], temperature: 0.2 };
+  await cache.index("t", "a", cold, "ck-cold");
+  assert.equal(await cache.lookup("t", "a", warm), null);
+});

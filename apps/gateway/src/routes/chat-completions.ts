@@ -313,8 +313,11 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
             // A streaming response cannot be shared between two clients,
             // and an uncacheable one (tools, high temperature) is not
             // safe to treat as interchangeable.
-            const dispatch = async (): Promise<ChatCompletionResponse> => {
-              const result = await adapter.dispatchJson(dispatchCtx);
+            const dispatch = async (signal: AbortSignal = abortController.signal): Promise<ChatCompletionResponse> => {
+              // When coalescing, this runs under single-flight's shared
+              // signal -- which aborts only once every waiter has gone, not
+              // when the leader alone disconnects.
+              const result = await adapter.dispatchJson({ ...dispatchCtx, signal });
               return {
                 id: `chatcmpl-${Date.now()}`,
                 object: "chat.completion" as const,
@@ -336,7 +339,7 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
             };
 
             const { value: responseBody, joined } = cacheable
-              ? await singleFlight.run(cacheKey, dispatch)
+              ? await singleFlight.run(cacheKey, dispatch, abortController.signal)
               : { value: await dispatch(), joined: false };
 
             recordUpstreamLatency();
@@ -464,8 +467,24 @@ export function registerChatCompletionsRoute(app: FastifyInstance, deps: ChatRou
                   await reply.send(body);
                   return true;
                 } catch {
-                  // Retry failed too; fall through to refund + failover
-                  // below, which settles this attempt exactly once.
+                  // If the client vanished during the retry, the provider may
+                  // already be doing real work -- settle like the
+                  // first-attempt abort path rather than refunding and
+                  // failing over, or a client could cancel for free after
+                  // cost was incurred.
+                  if (abortController.signal.aborted) {
+                    request.log.warn(
+                      { provider: target.provider, model: target.model },
+                      "client aborted during retry",
+                    );
+                    await settle(estimatedTotalTokens);
+                    responseFinished = true;
+                    metrics.incr("gateway_requests_total", { outcome: "client_abort" });
+                    outcome = "client_abort";
+                    return true; // handled: do not refund, do not fail over
+                  }
+                  // Retry failed for an upstream reason; fall through to
+                  // refund + failover below, which settles this attempt once.
                   return false;
                 }
               })();

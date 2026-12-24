@@ -74,3 +74,25 @@ test("admission estimate is not cheaper than the settled cost for the same token
   const settled = actualCostMicros("gemini", { promptTokens: tokens, completionTokens: 0 }, "gemini-1.5-pro");
   assert.ok(reserved >= settled);
 });
+
+test("an unlisted model of a known provider is never priced below a listed one", () => {
+  // Fail-closed: providers add models faster than this table gets updated,
+  // so the bare-provider fallback must be a ceiling over its known models.
+  // Regression: openrouter's fallback (3.0) was cheaper than its own listed
+  // claude-3.5-haiku (4.0), so an unlisted OpenRouter model was admitted
+  // below a price we already knew was higher.
+  const unlisted = rateFor("openrouter", "some/model-added-last-tuesday");
+  const listedExpensive = rateFor("openrouter", "anthropic/claude-3.5-haiku");
+  assert.ok(
+    unlisted.output >= listedExpensive.output,
+    `fallback output ${unlisted.output} underprices known ${listedExpensive.output}`,
+  );
+});
+
+test("an entirely unknown provider is priced at or above every known rate", () => {
+  const unknown = rateFor("some-provider-we-have-never-heard-of");
+  for (const provider of ["groq", "gemini", "openrouter"]) {
+    assert.ok(unknown.output >= rateFor(provider).output);
+    assert.ok(unknown.input >= rateFor(provider).input);
+  }
+});

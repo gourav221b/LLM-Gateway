@@ -30,6 +30,14 @@ const BUCKET_MS = 60_000;
 /** Bounded so a Postgres outage can't grow the buffer until the process OOMs. */
 const MAX_BUFFERED_ROWS = 10_000;
 
+/**
+ * Rows per INSERT. A single 10k-row statement risks the parameter limit and
+ * makes one failure discard everything; chunking means a bad chunk loses only
+ * itself. 12 columns x 500 rows is comfortably under Postgres's 65535
+ * bind-parameter ceiling.
+ */
+const FLUSH_CHUNK_ROWS = 500;
+
 interface Row {
   bucketStart: Date;
   teamId: string;
@@ -68,6 +76,10 @@ export function createUsageRecorder(options: UsageRecorderOptions): UsageRecorde
   // minute of steady traffic is one row per series, not one row per request.
   let pending = new Map<string, Row>();
   let timer: NodeJS.Timeout | undefined;
+  // One flush at a time. The timer fires on a fixed interval regardless of
+  // whether the previous flush finished, so a slow Postgres would otherwise
+  // stack overlapping inserts on top of each other.
+  let inFlight: Promise<void> | undefined;
 
   const recorder: UsageRecorder = {
     record(event) {
@@ -105,17 +117,51 @@ export function createUsageRecorder(options: UsageRecorderOptions): UsageRecorde
     },
 
     async flush() {
+      // Join the in-flight flush rather than racing it.
+      if (inFlight) return inFlight;
       if (pending.size === 0) return;
       // Swap first: a record() arriving during the await must land in the
       // next batch, not be dropped by a post-await clear.
       const batch = [...pending.values()];
       pending = new Map();
 
+      inFlight = (async () => {
+        for (let i = 0; i < batch.length; i += FLUSH_CHUNK_ROWS) {
+          await writeChunk(batch.slice(i, i + FLUSH_CHUNK_ROWS));
+        }
+      })();
       try {
-        await db
+        await inFlight;
+      } finally {
+        inFlight = undefined;
+      }
+    },
+
+    start() {
+      timer = setInterval(() => void recorder.flush(), flushIntervalMs);
+      timer.unref();
+    },
+
+    async stop() {
+      if (timer) clearInterval(timer);
+      // Await any in-flight flush, then drain whatever arrived during it.
+      if (inFlight) await inFlight;
+      await recorder.flush();
+    },
+
+    pendingRows() {
+      return pending.size;
+    },
+  };
+
+  /** One chunk; never throws, so a bad chunk cannot discard the others. */
+  async function writeChunk(chunk: Row[]): Promise<void> {
+    if (chunk.length === 0) return;
+    try {
+      await db
           .insert(usageRollups)
           .values(
-            batch.map((row) => ({
+            chunk.map((row) => ({
               id: randomUUID(),
               bucketStart: row.bucketStart,
               teamId: row.teamId,
@@ -149,29 +195,14 @@ export function createUsageRecorder(options: UsageRecorderOptions): UsageRecorde
               failovers: sql`${usageRollups.failovers} + excluded.failovers`,
             },
           });
-      } catch (err) {
-        // Dropped, not retried: a retry queue in front of an unhealthy
-        // Postgres is the same unbounded buffer with extra steps. The
-        // counter is the signal to alert on.
-        metrics.incr("gateway_usage_flush_failures_total");
-        logger.error({ err, rows: batch.length }, "usage rollup flush failed, dropping batch");
-      }
-    },
-
-    start() {
-      timer = setInterval(() => void recorder.flush(), flushIntervalMs);
-      timer.unref();
-    },
-
-    async stop() {
-      if (timer) clearInterval(timer);
-      await recorder.flush();
-    },
-
-    pendingRows() {
-      return pending.size;
-    },
-  };
+    } catch (err) {
+      // Dropped, not retried: a retry queue in front of an unhealthy
+      // Postgres is the same unbounded buffer with extra steps. The
+      // counter is the signal to alert on.
+      metrics.incr("gateway_usage_flush_failures_total");
+      logger.error({ err, rows: chunk.length }, "usage rollup chunk failed, dropping it");
+    }
+  }
 
   return recorder;
 }

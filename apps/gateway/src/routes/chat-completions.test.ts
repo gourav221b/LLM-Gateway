@@ -347,3 +347,33 @@ test("a streaming response still carries the tier and budget headers", async () 
     await app.close();
   }
 });
+
+test("/metrics requires the token when METRICS_TOKEN is set", async () => {
+  process.env.METRICS_TOKEN = "scrape-secret";
+  try {
+    const { app } = await harness(tieredAlias, ["smart"]);
+    try {
+      assert.equal((await app.inject({ method: "GET", url: "/metrics" })).statusCode, 401);
+      assert.equal(
+        (await app.inject({ method: "GET", url: "/metrics", headers: { authorization: "Bearer wrong" } })).statusCode,
+        401,
+      );
+      const ok = await app.inject({
+        method: "GET",
+        url: "/metrics",
+        headers: { authorization: "Bearer scrape-secret" },
+      });
+      assert.equal(ok.statusCode, 200);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    delete process.env.METRICS_TOKEN;
+  }
+});
+
+test("/metrics stays open when no token is configured", async () => {
+  const { app } = await harness(tieredAlias, ["smart"]);
+  assert.equal((await app.inject({ method: "GET", url: "/metrics" })).statusCode, 200);
+  await app.close();
+});

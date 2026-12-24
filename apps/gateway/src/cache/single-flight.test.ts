@@ -60,3 +60,51 @@ test("a sequential call after settlement re-runs the work", async () => {
   await sf.run("k", work);
   assert.equal(calls, 2, "coalescing must not behave as a cache");
 });
+
+test("one caller disconnecting does not kill the shared call for the others", async () => {
+  // Regression: the shared upstream call used to run under the LEADER's
+  // abort signal, so the leader disconnecting failed every joiner too.
+  const sf = createSingleFlight<string>();
+  let sawAbort = false;
+  const work = async (signal: AbortSignal): Promise<string> => {
+    await new Promise((r) => setTimeout(r, 40));
+    sawAbort = signal.aborted;
+    return "done";
+  };
+
+  const leader = new AbortController();
+  const leaderCall = sf.run("k", work, leader.signal).catch(() => "leader-gone");
+  const joiner = sf.run("k", work, new AbortController().signal);
+
+  setTimeout(() => leader.abort(), 10);
+  const [leaderResult, joinerResult] = await Promise.all([leaderCall, joiner]);
+
+  assert.equal(leaderResult, "leader-gone", "the leader's own handler should see its abort");
+  assert.equal(joinerResult.value, "done", "the joiner must still get its answer");
+  assert.equal(sawAbort, false, "the shared call must not have been aborted");
+});
+
+test("the shared call is aborted once every waiter has gone", async () => {
+  const sf = createSingleFlight<string>();
+  let observed: AbortSignal | undefined;
+  const work = async (signal: AbortSignal): Promise<string> => {
+    observed = signal;
+    await new Promise((r) => setTimeout(r, 60));
+    return "done";
+  };
+  const a = new AbortController();
+  const b = new AbortController();
+  const pa = sf.run("k", work, a.signal).catch(() => "gone");
+  const pb = sf.run("k", work, b.signal).catch(() => "gone");
+  a.abort();
+  b.abort();
+  await Promise.all([pa, pb]);
+  assert.equal(observed?.aborted, true, "with nobody left waiting, the upstream call should be cancelled");
+});
+
+test("a caller that is already aborted does not start work it cannot receive", async () => {
+  const sf = createSingleFlight<string>();
+  const c = new AbortController();
+  c.abort();
+  await assert.rejects(() => sf.run("k", async () => "x", c.signal), { name: "AbortError" });
+});
