@@ -4,15 +4,23 @@ import type { Redis } from "ioredis";
 import type { SnapshotStore } from "./auth/snapshot.js";
 import { registerHealthRoutes, type ReadinessState } from "./routes/health.js";
 import { registerChatCompletionsRoute } from "./routes/chat-completions.js";
+import { createMetrics, type Metrics } from "./telemetry/metrics.js";
+import type { UsageRecorder } from "./usage/recorder.js";
+import type { SemanticCache } from "./cache/semantic.js";
 
 export interface BuildServerResult {
   app: FastifyInstance;
   readiness: ReadinessState;
+  metrics: Metrics;
 }
 
 export interface BuildServerDeps {
   redis: Redis;
   snapshotStore: SnapshotStore;
+  /** Shared with the recorder and semantic cache; one is created if omitted. */
+  metrics?: Metrics;
+  usage?: UsageRecorder;
+  semanticCache?: SemanticCache;
 }
 
 export function buildServer(deps: BuildServerDeps): BuildServerResult {
@@ -48,8 +56,10 @@ export function buildServer(deps: BuildServerDeps): BuildServerResult {
     allowedHeaders: ["Content-Type", "Authorization", "x-gateway-cache"],
   });
 
-  registerHealthRoutes(app, readiness);
-  registerChatCompletionsRoute(app, deps);
+  const metrics = deps.metrics ?? createMetrics();
 
-  return { app, readiness };
+  registerHealthRoutes(app, readiness, metrics);
+  registerChatCompletionsRoute(app, { ...deps, metrics });
+
+  return { app, readiness, metrics };
 }

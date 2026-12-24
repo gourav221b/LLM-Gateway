@@ -19,13 +19,19 @@ function corsHeaders(reply: FastifyReply): Record<string, string> {
   return {};
 }
 
-export function startSse(reply: FastifyReply): void {
+/**
+ * `extra` carries headers set via reply.header() that writeHead() would
+ * otherwise drop -- same reason CORS has to be re-applied here: nothing set
+ * through Fastify's pipeline survives a raw writeHead.
+ */
+export function startSse(reply: FastifyReply, extra: Record<string, string> = {}): void {
   reply.raw.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
     Connection: "keep-alive",
     "x-gateway-cache": "MISS",
     ...corsHeaders(reply),
+    ...extra,
   });
 }
 
