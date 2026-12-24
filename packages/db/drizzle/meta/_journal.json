@@ -8,6 +8,20 @@
       "when": 1797936504709,
       "tag": "0000_smiling_giant_man",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798056114471,
+      "tag": "0001_high_meteorite",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798056274638,
+      "tag": "0002_odd_the_captain",
+      "breakpoints": true
     }
   ]
 }

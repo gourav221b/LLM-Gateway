@@ -18,6 +18,8 @@ const targetSchema = z.object({
   priority: z.number().int().nonnegative(),
   timeoutMs: z.number().int().positive(),
   maxTokensCap: z.number().int().positive(),
+  // Optional: omit it and the target is routed purely by priority.
+  tier: z.enum(["cheap", "standard", "deep"]).optional(),
 });
 
 const createAliasSchema = z.object({
