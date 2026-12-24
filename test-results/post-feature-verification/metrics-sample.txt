@@ -1,0 +1,47 @@
+# HELP gateway_cache_total Cache lookups by result (hit, miss, bypass, semantic_hit).
+# TYPE gateway_cache_total counter
+gateway_cache_total{result="bypass"} 138061
+# HELP gateway_tokens_total Tokens settled against real provider usage, by direction.
+# TYPE gateway_tokens_total counter
+gateway_tokens_total{direction="input",provider="groq"} 1380610
+gateway_tokens_total{direction="output",provider="groq"} 690305
+# HELP gateway_cost_micros_total Settled cost in USD micros.
+# TYPE gateway_cost_micros_total counter
+gateway_cost_micros_total{provider="groq"} 1380610
+# HELP gateway_requests_total Chat completion requests by outcome.
+# TYPE gateway_requests_total counter
+gateway_requests_total{outcome="ok"} 138061
+# HELP gateway_upstream_latency_seconds Upstream provider latency.
+# TYPE gateway_upstream_latency_seconds histogram
+gateway_upstream_latency_seconds_bucket{provider="groq",le="0.005"} 132740
+gateway_upstream_latency_seconds_bucket{provider="groq",le="0.01"} 137768
+gateway_upstream_latency_seconds_bucket{provider="groq",le="0.025"} 138058
+gateway_upstream_latency_seconds_bucket{provider="groq",le="0.05"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="0.1"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="0.25"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="0.5"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="1"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="2.5"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="5"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="10"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="30"} 138061
+gateway_upstream_latency_seconds_bucket{provider="groq",le="+Inf"} 138061
+gateway_upstream_latency_seconds_sum{provider="groq"} 285.95457031500354
+gateway_upstream_latency_seconds_count{provider="groq"} 138061
+# HELP gateway_request_latency_seconds End-to-end gateway handler latency.
+# TYPE gateway_request_latency_seconds histogram
+gateway_request_latency_seconds_bucket{outcome="ok",le="0.005"} 90264
+gateway_request_latency_seconds_bucket{outcome="ok",le="0.01"} 133038
+gateway_request_latency_seconds_bucket{outcome="ok",le="0.025"} 137960
+gateway_request_latency_seconds_bucket{outcome="ok",le="0.05"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="0.1"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="0.25"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="0.5"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="1"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="2.5"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="5"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="10"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="30"} 138061
+gateway_request_latency_seconds_bucket{outcome="ok",le="+Inf"} 138061
+gateway_request_latency_seconds_sum{outcome="ok"} 641.8865530509954
+gateway_request_latency_seconds_count{outcome="ok"} 138061

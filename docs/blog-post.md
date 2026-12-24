@@ -10,6 +10,8 @@ I built a production-shaped gateway that sits in front of Groq, OpenRouter, and 
 
 The interesting part wasn't the happy path. It was everything that goes wrong around money and concurrency when you're not looking — and how a chain of "fix the bug, fix the bug the fix introduced" taught me more about this system than writing it did.
 
+Then I came back and added intent-based routing, request coalescing, usage persistence and a semantic cache — and three of the four turned out to be wrong in ways reading about them couldn't have told me. That's the second half.
+
 Repo's at [github.com/gourav221b/LLM-Gateway](https://github.com/gourav221b/LLM-Gateway) if you want to poke at the code directly instead of taking my word for anything below.
 
 ## The problem I was actually solving
@@ -149,6 +151,146 @@ Running the full stack in Docker (real Postgres, real Redis, a deterministic moc
 
 And the concurrency test from earlier, which matters more to me than the latency number: 70 simultaneous requests against a 60-RPM key landed Redis at exactly 60, never 61, confirmed by reading the counter directly rather than trusting response codes.
 
+
+## Round two: the features I thought I wanted
+
+Months later I came back to this with a list: continuous batching, smart model routing, semantic caching. The kind of list you write when you want a project to sound impressive.
+
+One of those three turned out to be the wrong idea entirely, one needed to be built a different way than I planned, and one worked exactly as hoped — and then taught me something uncomfortable about why I shouldn't turn it on.
+
+### Continuous batching is not a thing a proxy can do
+
+I wanted this because vLLM has it and it sounds fast. Then I actually thought about what it is.
+
+Continuous batching works because an inference server owns the GPU scheduler. It can interleave token generation across many requests at each forward pass, filling slots as sequences finish. That's the whole mechanism — it lives *inside* the thing doing the generating.
+
+My gateway is a proxy in front of Groq, OpenRouter, and Gemini over HTTP. There is no scheduler to interleave. The providers batch behind their own endpoints; I can't reach into their GPUs any more than I can reach into Cloudflare's.
+
+What a proxy *can* do is notice that ten identical requests arrived in the same second and only make one upstream call. That's single-flight, and it's about twenty lines:
+
+```ts
+async run(key, fn, callerSignal) {
+  let entry = inFlight.get(key);
+  const joined = entry !== undefined;
+  if (!entry) { /* ...start the call, store the promise... */ }
+  entry.waiters += 1;
+  // ...
+}
+```
+
+Ten identical concurrent requests, measured against the running stack: **two upstream calls instead of ten.** (Two rather than one because `curl` processes don't launch simultaneously — a second wave started just after the first settled but before the cache write landed. Real behaviour, not a bug, and I'd rather report the honest number.)
+
+The lesson isn't "single-flight is clever." It's that I'd picked a technique because of where I'd heard the name, not because I understood the mechanism. Five minutes of thinking about *why* continuous batching works would have told me it couldn't apply here.
+
+### Routing by intent, without asking a model what the intent is
+
+The obvious way to route by intent is to call a small fast model, ask it to classify the request, then route on the answer. I almost built that.
+
+Then I looked at my own latency number. The entire gateway adds ~6ms at p95. A classifier call is 200-400ms. I'd have made the classification step **fifty times more expensive than everything else the gateway does combined**, and added a second billable request to every single call, and introduced a new failure mode (classifier down → now what?) that needs a fallback path anyway.
+
+So the fallback path became the whole implementation. Tier the request from signals that are already sitting in the payload:
+
+```ts
+if (request.tools?.length) return { tier: "deep", reason: "tools_requested" };
+if (estimatedTokens >= 3000) return { tier: "deep", reason: "long_context" };
+if (CODE_MARKERS.some((m) => inspectable.includes(m))) return { tier: "deep", reason: "code_content" };
+// ...
+if (userMessages.length === 1 && inspectable.length <= 240) return { tier: "cheap", reason: "short_single_turn" };
+```
+
+Zero network calls. Microseconds. Two decisions in there I'd defend:
+
+**It reorders the chain, it doesn't filter it.** Every target stays available, so a tier-preferred target that fails pre-byte still fails over to the rest. Filtering would have quietly broken the failover guarantee I'd spent the first half of this project getting right.
+
+**It never falls back downward.** `deep → standard → cheap`, never the reverse. Routing hard work to a cheap model produces a bad answer the customer pays for anyway; routing easy work to an expensive model only costs money. Those aren't symmetric, so the error bias shouldn't be either.
+
+And it only inspects user and system turns — never the assistant's own output. Letting the assistant's prior turns vote means the tier ratchets upward for the rest of a conversation because the model once emitted a code fence. There's a test named after exactly that.
+
+### The semantic cache works. That's the problem.
+
+This one I was genuinely excited about, and it's the one I ended up shipping **disabled**.
+
+It works. Local Ollama running `nomic-embed-text`, 768 dimensions, cosine similarity against a bounded per-tenant candidate list in Redis. Prime it with "How do I reset my password?", then ask "how can i reset my password":
+
+```
+x-gateway-cache: SEMANTIC_HIT
+x-gateway-cache-similarity: 0.9819
+```
+
+A real hit on a reworded prompt that the exact-match cache cannot possibly catch. Exactly what I built it for.
+
+So I wrote a calibration script to pick the threshold properly instead of guessing, and that's where it got uncomfortable. Anchored on that same question:
+
+| Similarity | Prompt | Should hit? |
+|---|---|---|
+| 0.9819 | how can i reset my password | yes |
+| 0.9487 | I need to reset my password | yes |
+| 0.9241 | password reset — how? | yes |
+| **0.9037** | **Why can't I reset my password?** | **no** |
+| 0.8586 | How do I change my password? | no |
+| 0.3440 | What is the capital of France? | no |
+
+Look at the gap between the lowest true paraphrase (0.9241) and the highest thing that must *not* match (0.9037).
+
+**0.0204.**
+
+Two percentage points of cosine similarity separate "serve the cached answer" from "serve a how-to guide to someone asking why something is broken." And that distractor isn't a contrived edge case — "Why can't I reset my password?" is a completely ordinary support question whose correct answer has nothing to do with the reset instructions.
+
+Threshold at 0.90: catches all five paraphrases, and one false positive. At 0.93: four of five, zero false positives. At 0.95 (my original guess): only two of five, but safe.
+
+A two-point safe band that moves with your embedding model and your prompt mix is not something you ship enabled with a sensible default. So it ships off, the default stays conservative, the calibration script is committed so anyone can re-run it against their own model, and four tests now fail if the default ever drifts into the unsafe zone.
+
+The feature I was most excited to build is the feature I'd most strongly tell you to leave switched off until you've measured it yourself.
+
+### The table that was lying to me
+
+While wiring up spend tracking I went to read the cost table and found this:
+
+```ts
+const COST_PER_1K_TOKENS_MICROS = { groq: 50_000, openrouter: 0, gemini: 100_000 };
+```
+
+OpenRouter: zero. One flat rate per *provider*, regardless of which model you actually called, and one of them priced at nothing. Every budget this gateway had ever enforced — including the concurrency test I was so proud of in the first half of this post — was being enforced against a number I'd made up and then forgotten about.
+
+The fix is per-model rates split by direction, because output tokens cost 2-5x input on every provider. But the part worth keeping is what the automated security reviewer caught in *my fix*: I'd set OpenRouter's fallback to 3.0/Mtok while leaving a listed OpenRouter model at 4.0. So any model not explicitly in my table got admitted at a price I already knew was too low.
+
+That's now an assertion that runs at module load and refuses to start if a provider's fallback is ever cheaper than one of its own listed models. Pricing should fail closed; a too-large hold just gets refunded at reconcile, while a too-small one is how a budget quietly overruns.
+
+### Writing the bug, finding the bug, in the same afternoon
+
+Two more worth telling, because they're the same lesson from the first half of this post arriving again.
+
+**The header that vanished on streams.** I added `x-gateway-tier` to every response, tested it, saw it working. Then tested a streaming request and it wasn't there. `startSse` writes the response head with `reply.raw.writeHead()`, which bypasses Fastify's pipeline entirely and silently drops anything set via `reply.header()`.
+
+There was already a comment in that exact file explaining this — about CORS, which had been bitten by it before. I'd read that comment while writing the code and still didn't apply it to my own headers.
+
+**The abort signal I shared by accident.** Single-flight ran the shared upstream call under the *leader's* abort signal. So if the first caller disconnected, the upstream call was cancelled and **every joiner's request failed** — clients who were still perfectly connected, waiting for an answer that got killed because someone else closed their laptop.
+
+The fix is reference-counted waiters: the shared call gets its own `AbortController`, each caller races the shared promise against its own signal, and the upstream call is cancelled only once *every* waiter has gone. Then, while writing the regression test, I found the next layer of it — an already-aborted caller could still become the leader and start work nobody would ever receive.
+
+Then the test I wrote to verify a *different* fix caught a third one. I'd added `max_tokens` to the exact-match cache key, verified it live... and the semantic index key still had the same gap, so a 512-token request happily took a semantic hit from a 64-token answer. Similarity tells you the *question* matches. It says nothing about the constraints the cached answer was generated under.
+
+Three bugs, all in code I'd written that day, all found by actually running the thing rather than re-reading it.
+
+### What round two actually cost
+
+| | p90 | p95 |
+|---|---|---|
+| direct to the mock provider | 1.77ms | 2.10ms |
+| through the gateway | 7.13ms | 8.62ms |
+
+**6.52ms at p95**, with classification, coalescing, retry, usage recording and metrics all now running on every request — against 5.71ms before any of it existed. 310,793 requests, zero failures.
+
+(I first measured 10.86ms and nearly reported a regression. That run was at double the concurrency on a laptop also running Postgres, Redis and the mock upstream; both legs inflated together. The number was measuring my hardware, not my code. Worth checking before you panic — and worth publishing both numbers rather than only the flattering one.)
+
+The quota test from the first half of this post still holds with all of it in the path: 35 concurrent requests against a 20-RPM key, exactly 20 admitted, Redis's own counter reading `req = 20`.
+
+### The actual takeaway
+
+The first half of this post was about bugs I found by running the system. The second half is about something slightly worse: **three of the four things I set out to build were wrong in a way that reading about them couldn't have told me.** Continuous batching was the wrong mechanism for this layer. The LLM classifier was the wrong cost structure. The semantic cache was right but unshippable-by-default, and I only know that because I measured a 0.02 gap instead of trusting my own 0.95 guess.
+
+The common thread with the original bug chain is that none of it showed up from reading. It showed up from running a real model, against a real stack, and looking at the actual numbers — including the ones that made my work look worse than I'd hoped.
+
 ## What I'd tell someone building this themselves
 
 **Test against the real thing, not your mental model of it.** Every bug in this post existed in code that looked correct on a read-through. They only surfaced when I actually ran the containers, actually killed a connection mid-stream, actually checked what landed in Redis.
@@ -156,5 +298,9 @@ And the concurrency test from earlier, which matters more to me than the latency
 **Let an adversarial second pass happen on your own fixes, not just your first draft.** The bug chain above is three fixes deep — and every single one of those extra rounds caught something real. Your first fix for a bug is exactly as likely to be wrong as the original code was.
 
 **Pick the invariant before you pick the implementation.** "No database on the hot path," "no failover after the first byte," "money is an integer, never a float" — these weren't optimizations I added later. I decided them up front, and they made a lot of later decisions make themselves.
+
+**Understand the mechanism before you borrow the technique.** I put continuous batching on a roadmap because I'd heard the name next to "fast LLM serving," not because I knew why it works. It cannot work in a proxy. Five minutes of thinking about the actual mechanism would have saved me from putting it on the list at all.
+
+**Measure the thing you're about to make a default.** My semantic similarity threshold of 0.95 was a guess that happened to be safe. The measured safe band was 0.02 wide, with an ordinary support question sitting right at the edge. "Sensible default" is a claim about data you either have or don't.
 
 If you want to see the rest — the Gemini translation layer, the Helm chart, the full test suite, the complete history of what broke and how it got fixed — it's all at [github.com/gourav221b/LLM-Gateway](https://github.com/gourav221b/LLM-Gateway). I'd rather you read the code than my description of it.

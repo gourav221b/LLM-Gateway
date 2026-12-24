@@ -1,0 +1,22 @@
+                        Table "public.usage_rollups"
+     Column      |           Type           | Collation | Nullable | Default 
+-----------------+--------------------------+-----------+----------+---------
+ id              | text                     |           | not null | 
+ bucket_start    | timestamp with time zone |           | not null | 
+ team_id         | text                     |           | not null | 
+ key_id          | text                     |           | not null | 
+ provider        | text                     |           | not null | 
+ model           | text                     |           | not null | 
+ request_count   | integer                  |           | not null | 0
+ input_tokens    | integer                  |           | not null | 0
+ output_tokens   | integer                  |           | not null | 0
+ cost_usd_micros | bigint                   |           | not null | 0
+ cache_hits      | integer                  |           | not null | 0
+ failovers       | integer                  |           | not null | 0
+Indexes:
+    "usage_rollups_pkey" PRIMARY KEY, btree (id)
+    "usage_rollups_bucket_key" UNIQUE CONSTRAINT, btree (bucket_start, team_id, key_id, provider, model)
+Foreign-key constraints:
+    "usage_rollups_key_id_api_keys_id_fk" FOREIGN KEY (key_id) REFERENCES api_keys(id)
+    "usage_rollups_team_id_teams_id_fk" FOREIGN KEY (team_id) REFERENCES teams(id)
+

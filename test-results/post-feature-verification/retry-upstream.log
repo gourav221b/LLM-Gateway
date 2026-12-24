@@ -1,0 +1,4 @@
+[flaky] listening on 9091
+[flaky] call#1 prompt="probe" attempt=1
+[flaky] call#2 prompt="retry-proof-1" attempt=1
+[flaky] call#3 prompt="retry-proof-1" attempt=2
