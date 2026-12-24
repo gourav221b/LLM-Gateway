@@ -1,0 +1,26 @@
+anchor: "How do I reset my password?"
+
+SHOULD HIT (paraphrases):
+  0.9768  What is the way to reset my password?
+  0.9819  how can i reset my password
+  0.9487  I need to reset my password
+  0.9241  password reset — how?
+  0.9452  Help me reset my password please
+
+MUST NOT HIT (distractors):
+  0.8586  How do I change my password?
+  0.6723  How do I delete my account?
+  0.8156  How do I reset my username?
+  0.8224  How do I reset my password to 'hunter2'?
+  0.9037  Why can't I reset my password?
+  0.7951  How do I stop someone resetting my password?
+  0.3440  What is the capital of France?
+
+lowest paraphrase : 0.9241
+highest distractor: 0.9037  <- Why can't I reset my password?
+separation        : 0.0204
+  threshold 0.90: 5/5 paraphrases hit, 1 FALSE POSITIVES
+  threshold 0.93: 4/5 paraphrases hit, 0 FALSE POSITIVES
+  threshold 0.95: 2/5 paraphrases hit, 0 FALSE POSITIVES
+  threshold 0.97: 2/5 paraphrases hit, 0 FALSE POSITIVES
+  threshold 0.98: 1/5 paraphrases hit, 0 FALSE POSITIVES
