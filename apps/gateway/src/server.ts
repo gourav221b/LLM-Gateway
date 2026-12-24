@@ -54,6 +54,17 @@ export function buildServer(deps: BuildServerDeps): BuildServerResult {
     origin: allowedOrigins,
     methods: ["GET", "POST"],
     allowedHeaders: ["Content-Type", "Authorization", "x-gateway-cache"],
+    // Without this, a cross-origin fetch() can read none of these -- the
+    // browser hides every response header that isn't CORS-safelisted, even
+    // though the server sent them. The playground reads all of them to show
+    // what the gateway actually did with a request.
+    exposedHeaders: [
+      "x-gateway-cache",
+      "x-gateway-cache-similarity",
+      "x-gateway-tier",
+      "x-gateway-budget-remaining",
+      "retry-after",
+    ],
   });
 
   const metrics = deps.metrics ?? createMetrics();

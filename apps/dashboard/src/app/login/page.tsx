@@ -10,7 +10,7 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  async function handleSubmit(event: FormEvent) {
+  async function handleSubmit(event: FormEvent): Promise<void> {
     event.preventDefault();
     setSubmitting(true);
     setError(null);
@@ -25,7 +25,11 @@ export default function LoginPage() {
 
     if (!response.ok) {
       const body = await response.json().catch(() => ({ error: "unknown_error" }));
-      setError(body.error === "too_many_attempts" ? "Too many attempts. Try again later." : "Invalid credentials.");
+      setError(
+        body.error === "too_many_attempts"
+          ? "Too many attempts from this address. Wait 15 minutes and try again."
+          : "That username and password do not match.",
+      );
       return;
     }
 
@@ -34,36 +38,58 @@ export default function LoginPage() {
   }
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-6">
-      <h1 className="text-2xl font-semibold">Admin Sign In</h1>
-      <form onSubmit={handleSubmit} className="flex w-full max-w-sm flex-col gap-3">
-        <input
-          type="text"
-          autoComplete="username"
-          placeholder="Username"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          className="rounded border px-3 py-2"
-          required
-        />
-        <input
-          type="password"
-          autoComplete="current-password"
-          placeholder="Password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className="rounded border px-3 py-2"
-          required
-        />
-        {error && <p className="text-sm text-red-600">{error}</p>}
-        <button
-          type="submit"
-          disabled={submitting}
-          className="rounded bg-black px-3 py-2 text-white disabled:opacity-50"
-        >
-          {submitting ? "Signing in..." : "Sign in"}
-        </button>
-      </form>
+    <main
+      style={{
+        minHeight: "100vh",
+        display: "grid",
+        placeItems: "center",
+        padding: 24,
+      }}
+    >
+      <div style={{ width: "100%", maxWidth: 340 }}>
+        <h1 style={{ fontSize: 20 }}>LLM Gateway</h1>
+        <p style={{ color: "var(--text-dim)", marginTop: 6, marginBottom: 24 }}>
+          Sign in to the control plane.
+        </p>
+
+        <form onSubmit={handleSubmit} style={{ display: "grid", gap: 14 }}>
+          <div>
+            <label className="label" htmlFor="username">Username</label>
+            <input
+              id="username"
+              className="field"
+              type="text"
+              autoComplete="username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              required
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="password">Password</label>
+            <input
+              id="password"
+              className="field"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+          </div>
+
+          {error && <p className="notice notice-fault">{error}</p>}
+
+          <button type="submit" className="btn btn-primary" disabled={submitting}>
+            {submitting ? "Signing in…" : "Sign in"}
+          </button>
+        </form>
+
+        <p className="hint" style={{ marginTop: 20 }}>
+          Credentials come from ADMIN_USERNAME and ADMIN_PASSWORD_HASH in the dashboard&apos;s
+          environment. This build has one admin account.
+        </p>
+      </div>
     </main>
   );
 }

@@ -377,3 +377,23 @@ test("/metrics stays open when no token is configured", async () => {
   assert.equal((await app.inject({ method: "GET", url: "/metrics" })).statusCode, 200);
   await app.close();
 });
+
+test("the gateway's own headers are readable by a cross-origin browser client", async () => {
+  // Regression: the headers were sent but not listed in
+  // Access-Control-Expose-Headers, so a cross-origin fetch() could not read
+  // any of them -- the playground showed only the status code.
+  const { app } = await harness(tieredAlias, ["smart"]);
+  await withFakeGroq({}, async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { ...auth, origin: "http://localhost:3000" },
+      payload: body("hi"),
+    });
+    const exposed = (res.headers["access-control-expose-headers"] as string) ?? "";
+    for (const header of ["x-gateway-tier", "x-gateway-cache", "x-gateway-budget-remaining"]) {
+      assert.ok(exposed.includes(header), `${header} must be exposed, got: ${exposed || "(none)"}`);
+    }
+  });
+  await app.close();
+});

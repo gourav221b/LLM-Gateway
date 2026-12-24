@@ -1,1 +1,172 @@
 @import "tailwindcss";
+
+/*
+ * Control-plane instrument panel. Numbers are the content here -- every id,
+ * limit, key and latency is monospaced so columns align and a changed digit
+ * is visible without reading. Prose gets the system sans; nothing else does.
+ */
+:root {
+  --ground: #0d1117;
+  --surface: #161b22;
+  --surface-raised: #1c2128;
+  --line: #262c36;
+  --line-strong: #3d444d;
+
+  --text: #e6edf3;
+  --text-dim: #9198a1;
+  --text-faint: #656c76;
+
+  --signal: #58a6ff;
+  --signal-dim: #1f6feb;
+  --healthy: #3fb950;
+  --warning: #d29922;
+  --fault: #f85149;
+
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Tabular figures everywhere a number can change, so digits don't jitter. */
+.num, input, table, code, pre, .mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+h1, h2, h3 { font-weight: 560; letter-spacing: -0.012em; margin: 0; }
+h1 { font-size: 20px; }
+h2 { font-size: 15px; }
+p { margin: 0; }
+a { color: var(--signal); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* --- form controls --- */
+.field {
+  width: 100%;
+  background: var(--ground);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  padding: 7px 10px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.field::placeholder { color: var(--text-faint); }
+.field:focus {
+  outline: none;
+  border-color: var(--signal);
+  box-shadow: 0 0 0 3px rgb(88 166 255 / 0.18);
+}
+select.field { cursor: pointer; }
+textarea.field { font-family: var(--sans); line-height: 1.6; resize: vertical; }
+
+.label {
+  display: block;
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-bottom: 5px;
+}
+.hint { font-size: 12px; color: var(--text-faint); margin-top: 5px; }
+
+/* --- buttons --- */
+.btn {
+  background: var(--surface-raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 7px 13px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: var(--sans);
+}
+.btn:hover:not(:disabled) { border-color: var(--text-faint); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary {
+  background: var(--signal-dim);
+  border-color: var(--signal-dim);
+  color: #fff;
+}
+.btn-primary:hover:not(:disabled) { background: var(--signal); border-color: var(--signal); }
+.btn-quiet {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  padding: 3px 6px;
+}
+.btn-quiet:hover { color: var(--text); text-decoration: underline; }
+.btn-danger { color: var(--fault); }
+
+:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+
+/* --- panels & tables --- */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.panel-head {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+}
+.panel-body { padding: 16px; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th {
+  text-align: left;
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--text-dim);
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--sans);
+}
+td { padding: 11px 16px; border-bottom: 1px solid var(--line); }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: rgb(255 255 255 / 0.022); }
+td.right, th.right { text-align: right; }
+
+/* --- status --- */
+.dot {
+  display: inline-block;
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  margin-right: 7px;
+  vertical-align: 1px;
+}
+.dot-healthy { background: var(--healthy); }
+.dot-warning { background: var(--warning); }
+.dot-fault   { background: var(--fault); }
+.dot-off     { background: var(--text-faint); }
+
+.empty {
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--text-faint);
+  font-size: 13px;
+}
+
+.notice {
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--warning);
+  border-radius: 4px;
+  background: var(--surface-raised);
+  padding: 12px 14px;
+  font-size: 13px;
+}
+.notice-fault { border-left-color: var(--fault); }
